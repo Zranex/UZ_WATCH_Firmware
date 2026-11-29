@@ -219,10 +219,14 @@ void AppLauncherIcon::onIconTouchEventCallback(lv_event_t *event)
         if (icon->_flags.is_click_disable) {
             break;
         }
-        // Zoom out icon
-        lv_image_set_scale(icon_image_obj, icon->_image_press_zoom);
-        lv_obj_set_size(icon_image_obj, icon->_data.image.press_size.width, icon->_data.image.press_size.height);
-        lv_obj_refr_size(icon_image_obj);
+        // Zero-scale-jank press feedback: skip slow software bilinear downscale when press_size == default_size!
+        if (icon->_image_press_zoom != icon->_image_default_zoom) {
+            lv_image_set_scale(icon_image_obj, icon->_image_press_zoom);
+            lv_obj_set_size(icon_image_obj, icon->_data.image.press_size.width, icon->_data.image.press_size.height);
+            lv_obj_refr_size(icon_image_obj);
+        } else {
+            lv_obj_set_style_opa(icon_image_obj, LV_OPA_70, 0);
+        }
         icon->_flags.is_pressed_losted = false;
         break;
     case LV_EVENT_PRESS_LOST:
@@ -231,10 +235,13 @@ void AppLauncherIcon::onIconTouchEventCallback(lv_event_t *event)
         [[fallthrough]];
     case LV_EVENT_RELEASED:
         ESP_UTILS_LOGD("Released");
-        // Zoom in icon
-        lv_image_set_scale(icon_image_obj, icon->_image_default_zoom);
-        lv_obj_set_size(icon_image_obj, icon->_data.image.default_size.width, icon->_data.image.default_size.height);
-        lv_obj_refr_size(icon_image_obj);
+        if (icon->_image_press_zoom != icon->_image_default_zoom) {
+            lv_image_set_scale(icon_image_obj, icon->_image_default_zoom);
+            lv_obj_set_size(icon_image_obj, icon->_data.image.default_size.width, icon->_data.image.default_size.height);
+            lv_obj_refr_size(icon_image_obj);
+        } else {
+            lv_obj_set_style_opa(icon_image_obj, LV_OPA_COVER, 0);
+        }
         break;
     default:
         ESP_UTILS_CHECK_FALSE_EXIT(false, "Invalid event code(%d)", event_code);

@@ -36,6 +36,9 @@ public:
     void cycle_tone();
     void cycle_style();
     void cycle_voice();
+    void toggle_voice_barge();
+    bool is_voice_barge_enabled() const { return _voice_barge_enabled; }
+    void set_voice_barge_enabled(bool enabled);
     const char* get_voice_name() const;
     void render_monolith_frame();
 
@@ -56,6 +59,8 @@ private:
     lv_obj_t* _params_label;
     lv_obj_t* _btn_tone;
     lv_obj_t* _btn_tone_label;
+    lv_obj_t* _btn_barge;
+    lv_obj_t* _btn_barge_label;
     lv_obj_t* _monolith_img;
     lv_obj_t* _status_label;
     lv_obj_t* _dialog_card;
@@ -77,6 +82,7 @@ private:
     int _monolith_tone;   // 0=Beyaz, 1=Celik, 2=Amber, 3=Yesil
     int _monolith_style;  // 0=Saf TARS, 1=NASA Telemetri, 2=Asimetrik
     int _voice_idx;       // 0=Charon, 1=Fenrir, 2=Orus, 3=Puck, 4=Aoede
+    bool _voice_barge_enabled; // Full-Duplex 24kHz Echo-Gated "Dur beni dinle"
     volatile bool _turbo_mode;
     volatile int _vis_state;
     volatile int _live_mic_pct;

@@ -42,6 +42,7 @@ extern "C" {
 #include "app_school.hpp"
 #include "app_power.hpp"
 #include "app_tars.hpp"
+#include "tars_alarms.hpp"
 #include "app_call_manager.hpp"
 
 extern "C" {
@@ -397,6 +398,7 @@ extern "C" void app_main(void)
 
     // Hardware RTC-backed School Bell Background Engine (Works 100% reliably even when screen sleeps)
     AppSchool::start_background_timer();
+    tars_alarms_init();
 
     ESP_UTILS_LOGI("UZ WATCH v3 - Sistem Hazir!");
     ble_manager_init();

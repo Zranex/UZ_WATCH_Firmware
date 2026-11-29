@@ -21,7 +21,10 @@
 #include <sys/socket.h>
 #include <sys/select.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <arpa/inet.h>
+#include <fcntl.h>
+#include <errno.h>
 #include <unistd.h>
 #include <string.h>
 #include <stdio.h>
@@ -35,7 +38,57 @@ static const char* TAG = "TV_CTRL";
 
 #define TV_DEFAULT_IP       "192.168.1.159"
 #define TV_REMOTE_PORT      "6466"
+#define TV_REMOTE_PORT_NUM  6466
 #define TV_IDLE_CLOSE_MS    25000
+
+// Fast non-blocking TCP connect with strict select() timeout (prevents 60s LwIP hang when TV/PC is off!)
+static int tv_lan_connect_timeout(const char* ip, uint16_t port, int connect_ms, int io_ms) {
+    int sock = socket(AF_INET, SOCK_STREAM, IPPROTO_IP);
+    if (sock < 0) return -1;
+
+    struct sockaddr_in dst = {};
+    dst.sin_family = AF_INET;
+    dst.sin_port = htons(port);
+    dst.sin_addr.s_addr = inet_addr(ip);
+
+    int flags = fcntl(sock, F_GETFL, 0);
+    if (flags >= 0) fcntl(sock, F_SETFL, flags | O_NONBLOCK);
+
+    int rc = connect(sock, (struct sockaddr*)&dst, sizeof(dst));
+    if (rc != 0) {
+        if (errno != EINPROGRESS && errno != EALREADY) {
+            close(sock);
+            return -1;
+        }
+        fd_set wfds, efds;
+        FD_ZERO(&wfds);
+        FD_ZERO(&efds);
+        FD_SET(sock, &wfds);
+        FD_SET(sock, &efds);
+        struct timeval tv = { .tv_sec = connect_ms / 1000, .tv_usec = (connect_ms % 1000) * 1000 };
+        int sel = select(sock + 1, nullptr, &wfds, &efds, &tv);
+        if (sel <= 0) {
+            errno = (sel == 0) ? ETIMEDOUT : errno;
+            close(sock);
+            return -1;
+        }
+        int so_err = 0;
+        socklen_t err_len = sizeof(so_err);
+        if (getsockopt(sock, SOL_SOCKET, SO_ERROR, &so_err, &err_len) != 0 || so_err != 0) {
+            errno = so_err ? so_err : ECONNREFUSED;
+            close(sock);
+            return -1;
+        }
+    }
+
+    if (flags >= 0) fcntl(sock, F_SETFL, flags & ~O_NONBLOCK);
+    int one = 1;
+    setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    struct timeval io_tv = { .tv_sec = io_ms / 1000, .tv_usec = (io_ms % 1000) * 1000 };
+    setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &io_tv, sizeof(io_tv));
+    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &io_tv, sizeof(io_tv));
+    return sock;
+}
 
 // Standard Android KeyCodes (remotemessage.proto)
 enum TvKeyCode {
@@ -337,16 +390,14 @@ static bool tv_connect_locked(void) {
     }
 
     wifi_manager_mark_activity();
-    int ret = mbedtls_net_connect(&s_tv->net, TV_DEFAULT_IP, TV_REMOTE_PORT, MBEDTLS_NET_PROTO_TCP);
-    if (ret != 0) {
-        ESP_LOGW(TAG, "TCP connect to %s:%s failed (-0x%04X)", TV_DEFAULT_IP, TV_REMOTE_PORT, -ret);
+    int fd = tv_lan_connect_timeout(TV_DEFAULT_IP, TV_REMOTE_PORT_NUM, 1200, 2500);
+    if (fd < 0) {
+        ESP_LOGW(TAG, "TCP connect to %s:%s timeout/failed (errno=%d, fast <1.2s)", TV_DEFAULT_IP, TV_REMOTE_PORT, errno);
         tv_close_locked();
         return false;
     }
-
-    struct timeval tv_to = { .tv_sec = 3, .tv_usec = 0 };
-    setsockopt(s_tv->net.fd, SOL_SOCKET, SO_SNDTIMEO, &tv_to, sizeof(tv_to));
-    setsockopt(s_tv->net.fd, SOL_SOCKET, SO_RCVTIMEO, &tv_to, sizeof(tv_to));
+    s_tv->net.fd = fd;
+    int ret = 0;
 
     if (mbedtls_ssl_config_defaults(&s_tv->conf, MBEDTLS_SSL_IS_CLIENT,
                                     MBEDTLS_SSL_TRANSPORT_STREAM, MBEDTLS_SSL_PRESET_DEFAULT) != 0) {
@@ -497,32 +548,23 @@ static bool tv_resolve_youtube_via_pc(const char* query, char* out_url, size_t m
     enc[eo] = '\0';
 
     bool ok = false;
-    struct sockaddr_in dst = {};
-    dst.sin_family = AF_INET;
-    dst.sin_port = htons(5000);
-    dst.sin_addr.s_addr = inet_addr(pc_ip);
-    int sock = socket(AF_INET, SOCK_STREAM, IPPROTO_IP);
+    int sock = tv_lan_connect_timeout(pc_ip, 5000, 850, 2500);
     if (sock >= 0) {
-        struct timeval tv = { .tv_sec = 3, .tv_usec = 500000 };
-        setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-        setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-        if (connect(sock, (struct sockaddr*)&dst, sizeof(dst)) == 0) {
-            int rl = snprintf(req, 384, "GET /yt_resolve?q=%s HTTP/1.1\r\nHost: %s:5000\r\nConnection: close\r\n\r\n", enc, pc_ip);
-            if (rl > 0 && send(sock, req, rl, 0) > 0) {
-                memset(rx, 0, 512);
-                int n = recv(sock, rx, 511, 0);
-                if (n > 0) {
-                    const char* k = strstr(rx, "\"url\"");
-                    const char* c = k ? strchr(k + 5, ':') : nullptr;
-                    const char* q1 = c ? strchr(c, '"') : nullptr;
-                    const char* q2 = q1 ? strchr(q1 + 1, '"') : nullptr;
-                    if (q1 && q2 && q2 > q1 + 10) {
-                        size_t ulen = (size_t)(q2 - (q1 + 1));
-                        if (ulen < max_len) {
-                            memcpy(out_url, q1 + 1, ulen);
-                            out_url[ulen] = '\0';
-                            ok = true;
-                        }
+        int rl = snprintf(req, 384, "GET /yt_resolve?q=%s HTTP/1.1\r\nHost: %s:5000\r\nConnection: close\r\n\r\n", enc, pc_ip);
+        if (rl > 0 && send(sock, req, rl, 0) > 0) {
+            memset(rx, 0, 512);
+            int n = recv(sock, rx, 511, 0);
+            if (n > 0) {
+                const char* k = strstr(rx, "\"url\"");
+                const char* c = k ? strchr(k + 5, ':') : nullptr;
+                const char* q1 = c ? strchr(c, '"') : nullptr;
+                const char* q2 = q1 ? strchr(q1 + 1, '"') : nullptr;
+                if (q1 && q2 && q2 > q1 + 10) {
+                    size_t ulen = (size_t)(q2 - (q1 + 1));
+                    if (ulen < max_len) {
+                        memcpy(out_url, q1 + 1, ulen);
+                        out_url[ulen] = '\0';
+                        ok = true;
                     }
                 }
             }
@@ -628,12 +670,19 @@ bool tv_control_send(const char* cmd) {
     if (xSemaphoreTake(s_tv_mutex, pdMS_TO_TICKS(6000)) != pdTRUE) return false;
 
     bool ok = false;
+    bool had_session = (s_tv && s_tv->connected);
     for (int attempt = 0; attempt < 2 && !ok; attempt++) {
-        if (!tv_connect_locked()) continue;
+        if (!tv_connect_locked()) {
+            // If fresh TCP connect failed (TV is off), fast-fail immediately without doubling timeout!
+            if (!had_session) break;
+            had_session = false;
+            continue;
+        }
         ok = tv_dispatch_locked(cmd);
         if (!ok) {
             ESP_LOGW(TAG, "TV send [%s] failed on attempt %d -> reconnecting", cmd, attempt + 1);
             tv_close_locked();
+            had_session = false;
         }
     }
 

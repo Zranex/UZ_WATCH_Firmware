@@ -16,7 +16,7 @@ constexpr AppLauncherIcon::Data STYLESHEET_410_502_DARK_APP_LAUNCHER_ICON_DATA =
     },
     .image = {
         .default_size = gui::StyleSize::SQUARE(112),
-        .press_size = gui::StyleSize::SQUARE(100),
+        .press_size = gui::StyleSize::SQUARE(112),
     },
     .label = {
         .text_font = gui::StyleFont::SIZE(22),

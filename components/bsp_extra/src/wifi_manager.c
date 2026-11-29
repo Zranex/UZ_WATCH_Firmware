@@ -2,6 +2,7 @@
 #include "ble_manager.h"
 #include "esp_wifi.h"
 #include "esp_wifi_default.h"
+#include "esp_coexist.h"
 #include "esp_event.h"
 #include "esp_log.h"
 #include "nvs_flash.h"
@@ -44,8 +45,37 @@ typedef enum {
 static QueueHandle_t s_wifi_async_queue = NULL;
 static TaskHandle_t s_wifi_async_task = NULL;
 static esp_timer_handle_t s_idle_off_timer = NULL;
+static esp_timer_handle_t s_retry_timer = NULL;
 static volatile bool s_screen_sleeping = false;
+static volatile bool s_wifi_turbo = false;
+static volatile int s_last_rssi = -127;
 static volatile int64_t s_last_activity_us = 0;
+
+#define WIFI_MAX_CONNECT_RETRIES 6
+#define WIFI_STA_TX_POWER_QDBM   78  // 19.5 dBm (89 mW, legal TR/ETSI max — 4.5x stronger than original 13 dBm!)
+
+static void wifi_retry_timer_cb(void* arg) {
+    (void)arg;
+    if (!wifi_active || ap_active || current_state == WIFI_STATE_GOT_IP) return;
+    ESP_LOGI(TAG, "Backed-off Wi-Fi reconnect attempt %d/%d...", s_retry_count, WIFI_MAX_CONNECT_RETRIES);
+    esp_err_t err = esp_wifi_connect();
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "esp_wifi_connect retry returned %s", esp_err_to_name(err));
+    }
+}
+
+static void ensure_retry_timer(void) {
+    if (s_retry_timer == NULL) {
+        esp_timer_create_args_t args = {
+            .callback = wifi_retry_timer_cb,
+            .arg = NULL,
+            .dispatch_method = ESP_TIMER_TASK,
+            .name = "wifi_retry",
+            .skip_unhandled_events = true,
+        };
+        (void)esp_timer_create(&args, &s_retry_timer);
+    }
+}
 
 #define WIFI_IDLE_SLEEP_TIMEOUT_US (90ULL * 1000000ULL) // 90 seconds after screen sleep -> auto-stop STA (0 mA!)
 
@@ -149,35 +179,63 @@ static void wifi_event_handler(void* arg, esp_event_base_t event_base,
 {
     if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_START) {
         if (ap_active || !wifi_active) return;
-        ESP_LOGI(TAG, "Wi-Fi started (STA_START) -> Auto-connecting to %s...", DEFAULT_WIFI_SSID);
-        current_state = WIFI_STATE_CONNECTING;
-        s_retry_count = 0;
-        esp_wifi_connect();
+        // Connection is triggered right after wifi_manager_start() applies TR country(1-13) + HT20 + 19.5dBm!
+        ESP_LOGI(TAG, "Wi-Fi started (STA_START) — awaiting RF boost & connect...");
     } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
         if (ap_active || !wifi_active) return;
         wifi_event_sta_disconnected_t* disc = (wifi_event_sta_disconnected_t*)event_data;
-        ESP_LOGW(TAG, "Wi-Fi disconnected (reason: %d)", disc ? disc->reason : -1);
-        if (s_retry_count < 2) {
+        ESP_LOGW(TAG, "Wi-Fi disconnected (reason: %d, retry: %d/%d)", disc ? disc->reason : -1, s_retry_count, WIFI_MAX_CONNECT_RETRIES);
+        s_last_rssi = -127;
+        if (s_retry_count < WIFI_MAX_CONNECT_RETRIES) {
+            static const uint32_t kBackoffMs[WIFI_MAX_CONNECT_RETRIES] = { 350, 500, 800, 1000, 1200, 1500 };
+            uint32_t delay_ms = kBackoffMs[s_retry_count];
             s_retry_count++;
             current_state = WIFI_STATE_CONNECTING;
-            ESP_LOGI(TAG, "Reconnecting attempt %d/2...", s_retry_count);
-            esp_wifi_connect();
+            ble_manager_set_wifi_boost(true);
+            (void)esp_coex_preference_set(ESP_COEX_PREFER_WIFI);
+            ensure_retry_timer();
+            if (s_retry_timer) {
+                esp_timer_stop(s_retry_timer);
+                (void)esp_timer_start_once(s_retry_timer, (uint64_t)delay_ms * 1000ULL);
+                ESP_LOGI(TAG, "Scheduled Wi-Fi retry %d/%d in %lums...", s_retry_count, WIFI_MAX_CONNECT_RETRIES, (unsigned long)delay_ms);
+            } else {
+                esp_wifi_connect();
+            }
         } else {
             s_retry_count = 0;
             current_state = WIFI_STATE_FAILED;
-            ESP_LOGW(TAG, "Wi-Fi AP unreachable after 2 attempts. Auto-stopping Wi-Fi to save battery!");
+            ble_manager_set_wifi_boost(false);
+            ESP_LOGW(TAG, "Wi-Fi AP unreachable after %d attempts. Auto-stopping Wi-Fi to save battery!", WIFI_MAX_CONNECT_RETRIES);
             trigger_wifi_auto_stop(s_wifi_session_id);
         }
     } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_CONNECTED) {
         if (ap_active || !wifi_active) return;
-        ESP_LOGI(TAG, "[WIFI] STA_CONNECTED to %s", DEFAULT_WIFI_SSID);
+        if (s_retry_timer) esp_timer_stop(s_retry_timer);
+        wifi_ap_record_t ap = {0};
+        if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
+            s_last_rssi = ap.rssi;
+            ESP_LOGI(TAG, "[WIFI] STA_CONNECTED to %s (RSSI=%d dBm, ch=%u, auth=%d)",
+                     DEFAULT_WIFI_SSID, ap.rssi, (unsigned)ap.primary, (int)ap.authmode);
+        } else {
+            ESP_LOGI(TAG, "[WIFI] STA_CONNECTED to %s", DEFAULT_WIFI_SSID);
+        }
         current_state = WIFI_STATE_CONNECTED;
         s_retry_count = 0;
     } else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
         if (ap_active || !wifi_active) return;
+        if (s_retry_timer) esp_timer_stop(s_retry_timer);
         ip_event_got_ip_t* event = (ip_event_got_ip_t*) event_data;
-        ESP_LOGI(TAG, "[IP] GOT_IP: " IPSTR, IP2STR(&event->ip_info.ip));
+        wifi_ap_record_t ap = {0};
+        if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
+            s_last_rssi = ap.rssi;
+        }
+        int8_t txp = 0;
+        (void)esp_wifi_get_max_tx_power(&txp);
+        ESP_LOGI(TAG, "[IP] GOT_IP: " IPSTR " (RSSI=%d dBm, ch=%u, tx=%.2fdBm)",
+                 IP2STR(&event->ip_info.ip), s_last_rssi, (unsigned)ap.primary, txp * 0.25f);
         current_state = WIFI_STATE_GOT_IP;
+        ble_manager_set_wifi_boost(s_wifi_turbo);
+        (void)esp_coex_preference_set(s_wifi_turbo ? ESP_COEX_PREFER_WIFI : ESP_COEX_PREFER_BALANCE);
         wifi_print_telemetry("GOT_IP");
 
         if (!esp_sntp_enabled()) {
@@ -231,7 +289,7 @@ esp_err_t wifi_manager_pre_init(void)
 
 static void wifi_connect_watchdog_task(void* pv) {
     uint32_t my_session = (uint32_t)(uintptr_t)pv;
-    for (int i = 0; i < 60; i++) {
+    for (int i = 0; i < 88; i++) { // 22s allows 6 backed-off weak-signal room retries to complete!
         vTaskDelay(pdMS_TO_TICKS(250));
         if (s_wifi_session_id != my_session || !wifi_active || ap_active || current_state == WIFI_STATE_GOT_IP) {
             vTaskDelete(NULL);
@@ -240,7 +298,7 @@ static void wifi_connect_watchdog_task(void* pv) {
     }
     if (s_wifi_session_id == my_session && wifi_active && !ap_active &&
         current_state != WIFI_STATE_GOT_IP && current_state != WIFI_STATE_CONNECTED) {
-        ESP_LOGW(TAG, "Wi-Fi watchdog timeout (15s) -> Shutting down Wi-Fi radio to preserve battery!");
+        ESP_LOGW(TAG, "Wi-Fi watchdog timeout (22s) -> Shutting down Wi-Fi radio to preserve battery!");
         wifi_manager_stop();
     }
     vTaskDelete(NULL);
@@ -357,22 +415,46 @@ esp_err_t wifi_manager_start(void)
     wifi_config_t wifi_config = {0};
     strncpy((char *)wifi_config.sta.ssid, DEFAULT_WIFI_SSID, sizeof(wifi_config.sta.ssid) - 1);
     strncpy((char *)wifi_config.sta.password, DEFAULT_WIFI_PASSWORD, sizeof(wifi_config.sta.password) - 1);
-    wifi_config.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
+    wifi_config.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;
+    wifi_config.sta.sort_method = WIFI_CONNECT_AP_BY_SIGNAL;
+    wifi_config.sta.threshold.authmode = WIFI_AUTH_WPA_WPA2_PSK;
+    wifi_config.sta.pmf_cfg.capable = true;
+    wifi_config.sta.pmf_cfg.required = false;
+    wifi_config.sta.failure_retry_cnt = 5;
+    wifi_config.sta.listen_interval = 1;
     esp_wifi_set_config(WIFI_IF_STA, &wifi_config);
+
+    // Pause idle BLE advertising (only if phone isn't connected) & prefer Wi-Fi RF during association!
+    ble_manager_set_wifi_boost(true);
+    (void)esp_coex_preference_set(ESP_COEX_PREFER_WIFI);
 
     err = esp_wifi_start();
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "esp_wifi_start(STA) failed: %s", esp_err_to_name(err));
+        ble_manager_set_wifi_boost(false);
         wifi_manager_stop();
         xSemaphoreGiveRecursive(s_wifi_mutex);
         return err;
     }
 
-    // Cap Max TX power to 13 dBm (52 in 0.25 dBm units) to eliminate brownouts
-    esp_wifi_set_max_tx_power(52);
-
-    // Enable Modem-Sleep power saving (required for BLE + Wi-Fi STA coexistence)
+    // CRITICAL ESP-IDF ORDER: Apply TR country (ch 1-13 active scan!), HT20 (+3dB RX), 11b/g/n & 19.5dBm AFTER esp_wifi_start()!
+    wifi_country_t tr_country = {
+        .cc = "TR",
+        .schan = 1,
+        .nchan = 13,
+        .max_tx_power = 20,
+        .policy = WIFI_COUNTRY_POLICY_MANUAL,
+    };
+    (void)esp_wifi_set_country(&tr_country);
+    (void)esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT20);
+    (void)esp_wifi_set_protocol(WIFI_IF_STA, WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N);
+    (void)esp_wifi_set_max_tx_power(WIFI_STA_TX_POWER_QDBM);
     (void)esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
+
+    // Now initiate STA connect with full RF range & Turkey ch 1-13 already active!
+    current_state = WIFI_STATE_CONNECTING;
+    s_retry_count = 0;
+    (void)esp_wifi_connect();
     s_last_activity_us = esp_timer_get_time();
     if (s_screen_sleeping) {
         ensure_idle_timer();
@@ -395,9 +477,16 @@ esp_err_t wifi_manager_stop(void)
     xSemaphoreTakeRecursive(s_wifi_mutex, portMAX_DELAY);
 
     s_wifi_session_id++; // Cooperatively cancels any running watchdog/autostop without unsafe vTaskDelete!
+    if (s_retry_timer) {
+        esp_timer_stop(s_retry_timer);
+    }
     if (s_idle_off_timer) {
         esp_timer_stop(s_idle_off_timer);
     }
+    s_wifi_turbo = false;
+    s_last_rssi = -127;
+    ble_manager_set_wifi_boost(false);
+    (void)esp_coex_preference_set(ESP_COEX_PREFER_BALANCE);
 
     if (!wifi_active) {
         xSemaphoreGiveRecursive(s_wifi_mutex);
@@ -463,15 +552,31 @@ void wifi_manager_refresh_ps(void)
 
 void wifi_manager_set_turbo(bool enable)
 {
+    s_wifi_turbo = enable;
+    ble_manager_set_wifi_boost(enable);
     ensure_wifi_mutex();
     if (xSemaphoreTakeRecursive(s_wifi_mutex, pdMS_TO_TICKS(150)) == pdTRUE) {
         if (wifi_active && !ap_active) {
+            // Prioritize Wi-Fi RF over BLE during Gemini Live & TLS handshakes (even while BLE is connected!)
+            (void)esp_coex_preference_set(enable ? ESP_COEX_PREFER_WIFI : ESP_COEX_PREFER_BALANCE);
             // ESP-IDF RF Coexistence rule: WIFI_PS_NONE is forbidden while BLE is active!
             wifi_ps_type_t target = (enable && !ble_manager_is_active()) ? WIFI_PS_NONE : WIFI_PS_MIN_MODEM;
             (void)esp_wifi_set_ps(target);
         }
         xSemaphoreGiveRecursive(s_wifi_mutex);
     }
+}
+
+int wifi_manager_get_rssi(void)
+{
+    if (!wifi_active || ap_active || current_state != WIFI_STATE_GOT_IP) {
+        return -127;
+    }
+    wifi_ap_record_t ap = {0};
+    if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
+        s_last_rssi = ap.rssi;
+    }
+    return s_last_rssi;
 }
 
 bool wifi_manager_is_active(void)
@@ -611,11 +716,20 @@ esp_err_t wifi_manager_connect_default(void)
     }
     s_retry_count = 0;
     current_state = WIFI_STATE_CONNECTING;
+    if (s_retry_timer) esp_timer_stop(s_retry_timer);
     wifi_config_t wifi_config = {0};
     strncpy((char *)wifi_config.sta.ssid, DEFAULT_WIFI_SSID, sizeof(wifi_config.sta.ssid) - 1);
     strncpy((char *)wifi_config.sta.password, DEFAULT_WIFI_PASSWORD, sizeof(wifi_config.sta.password) - 1);
-    wifi_config.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
+    wifi_config.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;
+    wifi_config.sta.sort_method = WIFI_CONNECT_AP_BY_SIGNAL;
+    wifi_config.sta.threshold.authmode = WIFI_AUTH_WPA_WPA2_PSK;
+    wifi_config.sta.pmf_cfg.capable = true;
+    wifi_config.sta.pmf_cfg.required = false;
+    wifi_config.sta.failure_retry_cnt = 5;
+    wifi_config.sta.listen_interval = 1;
     esp_wifi_set_config(WIFI_IF_STA, &wifi_config);
+    ble_manager_set_wifi_boost(true);
+    (void)esp_coex_preference_set(ESP_COEX_PREFER_WIFI);
     ESP_LOGI(TAG, "Connecting to default Wi-Fi: %s...", DEFAULT_WIFI_SSID);
     esp_err_t err = esp_wifi_connect();
     xSemaphoreGiveRecursive(s_wifi_mutex);

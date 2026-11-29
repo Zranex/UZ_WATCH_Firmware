@@ -1,4 +1,6 @@
 #include "app_tars.hpp"
+#include "tars_alarms.hpp"
+#include "app_notifications_custom.hpp"
 #include "pc_control.hpp"
 #include "tv_control.hpp"
 #include "esp_log.h"
@@ -9,6 +11,7 @@
 #include "display_manager.h"
 #include "esp_codec_dev.h"
 #include "esp_tls.h"
+#include "esp_http_client.h"
 #include "esp_crt_bundle.h"
 #include "esp_random.h"
 #include "mbedtls/base64.h"
@@ -18,6 +21,7 @@
 #include "cJSON.h"
 #include "app_local_music.hpp"
 #include <sys/socket.h>
+#include <sys/select.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <arpa/inet.h>
@@ -40,7 +44,7 @@ esp_codec_dev_handle_t bsp_get_shared_mic_codec(void);
 extern const lv_image_dsc_t icon_voice_recorder;
 extern esp_codec_dev_handle_t spk_codec_dev;
 
-static const char* TAG = "TARS-6.0";
+static const char* TAG = "TARS-6.7";
 
 #define ESPHOME_SALON_IP      "192.168.1.102"
 #define TARS_SAMPLE_RATE      16000                                    // Mic hardware & VAD @ 16kHz -> streamed live to Gemini!
@@ -90,6 +94,7 @@ static const char* kTarsStyleNames[3] = { "SAF", "NASA", "ASIM" };
 
 static int s_shared_ui_tone = 0;
 static int s_shared_ui_style = 0;
+static volatile bool s_shared_voice_barge = false; // Default OFF = pure v6.0 studio half-duplex audio (zero self-cutouts!)
 static bool s_shared_prefs_loaded = false;
 
 static void tars_ensure_shared_prefs(void) {
@@ -101,6 +106,7 @@ static void tars_ensure_shared_prefs(void) {
         if (nvs_get_i32(h, "ui_tone", &v) == ESP_OK && v >= 0 && v < 4) s_shared_ui_tone = (int)v;
         if (nvs_get_i32(h, "ui_style", &v) == ESP_OK && v >= 0 && v < 3) s_shared_ui_style = (int)v;
         if (nvs_get_i32(h, "voice_idx", &v) == ESP_OK && v >= 0 && v < 5) s_shared_voice_idx = (int)v;
+        if (nvs_get_i32(h, "vbarge2", &v) == ESP_OK) s_shared_voice_barge = (v != 0);
         nvs_close(h);
     }
 }
@@ -597,6 +603,196 @@ extern "C" void app_tars_stop_all_audio(void) {
 }
 
 static char s_live_pc_telemetry[160] = {0};
+static char s_live_tool_result[420] = {0};
+
+struct TarsHttpBuf {
+    char* data;
+    size_t len;
+    size_t cap;
+};
+
+static esp_err_t tars_http_collect_evt(esp_http_client_event_t* evt) {
+    if (evt->event_id == HTTP_EVENT_ON_DATA && evt->user_data && evt->data && evt->data_len > 0) {
+        TarsHttpBuf* b = (TarsHttpBuf*)evt->user_data;
+        if (b->len + 1 < b->cap) {
+            size_t avail = (b->cap - 1) - b->len;
+            size_t copy_n = ((size_t)evt->data_len < avail) ? (size_t)evt->data_len : avail;
+            memcpy(b->data + b->len, evt->data, copy_n);
+            b->len += copy_n;
+            b->data[b->len] = '\0';
+        }
+    }
+    return ESP_OK;
+}
+
+static bool tars_http_get_json(const char* url, char* out_buf, size_t cap, int timeout_ms) {
+    if (!url || !out_buf || cap < 64) return false;
+    out_buf[0] = '\0';
+    TarsHttpBuf hb = { out_buf, 0, cap };
+    esp_http_client_config_t cfg = {};
+    cfg.url = url;
+    cfg.method = HTTP_METHOD_GET;
+    cfg.timeout_ms = timeout_ms;
+    cfg.crt_bundle_attach = esp_crt_bundle_attach;
+    cfg.event_handler = tars_http_collect_evt;
+    cfg.user_data = &hb;
+    cfg.buffer_size = 2048;
+
+    esp_http_client_handle_t c = esp_http_client_init(&cfg);
+    if (!c) return false;
+    esp_err_t err = esp_http_client_perform(c);
+    int code = esp_http_client_get_status_code(c);
+    esp_http_client_cleanup(c);
+    return (err == ESP_OK && code >= 200 && code < 300 && hb.len > 2);
+}
+
+// Live Google Search Grounding via Gemini 2.5 Flash REST + Zero-Quota Direct API Fallbacks (FX / Weather)
+static bool tars_run_live_google_search(const char* query, char* out_res, size_t max_len) {
+    if (!query || !query[0] || !out_res || max_len < 32) return false;
+    out_res[0] = '\0';
+    tars_load_gemini_key();
+
+    constexpr size_t RESP_CAP = 16384;
+    char* resp_buf = (char*)heap_caps_calloc(1, RESP_CAP, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!resp_buf) return false;
+
+    struct tm ti = {};
+    rtc_get_time(&ti);
+    char prompt[384];
+    snprintf(prompt, sizeof(prompt),
+             "Bugunun tarihi %02d.%02d.%04d. Google Arama ile dogrulanmis guncel bilgi ver. "
+             "Sadece en fazla 2 kisa, net Turkce cumle yaz (markdown veya madde isareti kullanma): %.220s",
+             ti.tm_mday, ti.tm_mon + 1, ti.tm_year + 1900, query);
+
+    cJSON* root = cJSON_CreateObject();
+    cJSON* contents = cJSON_AddArrayToObject(root, "contents");
+    cJSON* turn = cJSON_CreateObject();
+    cJSON* parts = cJSON_AddArrayToObject(turn, "parts");
+    cJSON* p0 = cJSON_CreateObject();
+    cJSON_AddStringToObject(p0, "text", prompt);
+    cJSON_AddItemToArray(parts, p0);
+    cJSON_AddItemToArray(contents, turn);
+
+    cJSON* tools = cJSON_AddArrayToObject(root, "tools");
+    cJSON* gs = cJSON_CreateObject();
+    cJSON_AddObjectToObject(gs, "google_search");
+    cJSON_AddItemToArray(tools, gs);
+
+    cJSON* gcfg = cJSON_AddObjectToObject(root, "generationConfig");
+    cJSON_AddNumberToObject(gcfg, "maxOutputTokens", 180);
+    cJSON* tcfg = cJSON_AddObjectToObject(gcfg, "thinkingConfig");
+    cJSON_AddNumberToObject(tcfg, "thinkingBudget", 0);
+
+    char* body = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+
+    bool ok = false;
+    if (body) {
+        char url[320];
+        snprintf(url, sizeof(url),
+                 "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=%s",
+                 s_gemini_api_key);
+        TarsHttpBuf hb = { resp_buf, 0, RESP_CAP };
+        esp_http_client_config_t cfg = {};
+        cfg.url = url;
+        cfg.method = HTTP_METHOD_POST;
+        cfg.timeout_ms = 8000;
+        cfg.crt_bundle_attach = esp_crt_bundle_attach;
+        cfg.event_handler = tars_http_collect_evt;
+        cfg.user_data = &hb;
+        cfg.buffer_size = 2048;
+        cfg.buffer_size_tx = 2048;
+
+        esp_http_client_handle_t client = esp_http_client_init(&cfg);
+        if (client) {
+            esp_http_client_set_header(client, "Content-Type", "application/json");
+            esp_http_client_set_post_field(client, body, (int)strlen(body));
+            int64_t t0 = esp_timer_get_time();
+            esp_err_t err = esp_http_client_perform(client);
+            int code = esp_http_client_get_status_code(client);
+            esp_http_client_cleanup(client);
+            ESP_LOGI(TAG, "WEB_SEARCH HTTP=%d (%dms, %uB) q='%.48s'",
+                     code, (int)((esp_timer_get_time() - t0) / 1000LL), (unsigned)hb.len, query);
+
+            if (err == ESP_OK && code == 200 && hb.len > 10) {
+                cJSON* j = cJSON_Parse(resp_buf);
+                if (j) {
+                    cJSON* cands = cJSON_GetObjectItem(j, "candidates");
+                    cJSON* c0 = cJSON_IsArray(cands) ? cJSON_GetArrayItem(cands, 0) : nullptr;
+                    cJSON* cnt = c0 ? cJSON_GetObjectItem(c0, "content") : nullptr;
+                    cJSON* rparts = cnt ? cJSON_GetObjectItem(cnt, "parts") : nullptr;
+                    if (cJSON_IsArray(rparts)) {
+                        size_t pos = 0;
+                        int np = cJSON_GetArraySize(rparts);
+                        for (int i = 0; i < np && pos + 4 < max_len; i++) {
+                            cJSON* rp = cJSON_GetArrayItem(rparts, i);
+                            cJSON* jt = rp ? cJSON_GetObjectItem(rp, "text") : nullptr;
+                            if (cJSON_IsString(jt) && jt->valuestring[0]) {
+                                int w = snprintf(out_res + pos, max_len - pos, "%s%s",
+                                                 (pos > 0) ? " " : "", jt->valuestring);
+                                if (w > 0) pos += (size_t)w;
+                            }
+                        }
+                        // Clean newlines/markdown symbols
+                        for (size_t i = 0; out_res[i]; i++) {
+                            if (out_res[i] == '\n' || out_res[i] == '\r' || out_res[i] == '*') out_res[i] = ' ';
+                        }
+                        ok = (strlen(out_res) >= 3);
+                    }
+                    cJSON_Delete(j);
+                }
+            }
+        }
+        free(body);
+    }
+
+    // Zero-Quota Free Direct Fallback if Gemini REST is busy/limited (Currency & Weather)
+    if (!ok) {
+        char low[160] = {0};
+        tars_utf8_to_ascii(low, query, sizeof(low));
+        for (size_t i = 0; low[i]; i++) low[i] = (char)tolower((unsigned char)low[i]);
+
+        if (strstr(low, "dolar") || strstr(low, "euro") || strstr(low, "doviz") || strstr(low, "kur")) {
+            if (tars_http_get_json("https://open.er-api.com/v6/latest/USD", resp_buf, RESP_CAP, 5000)) {
+                cJSON* j = cJSON_Parse(resp_buf);
+                cJSON* rates = j ? cJSON_GetObjectItem(j, "rates") : nullptr;
+                cJSON* try_r = rates ? cJSON_GetObjectItem(rates, "TRY") : nullptr;
+                cJSON* eur_r = rates ? cJSON_GetObjectItem(rates, "EUR") : nullptr;
+                if (cJSON_IsNumber(try_r) && try_r->valuedouble > 1.0) {
+                    double usd_try = try_r->valuedouble;
+                    double eur_try = (cJSON_IsNumber(eur_r) && eur_r->valuedouble > 0.1) ? (usd_try / eur_r->valuedouble) : 0.0;
+                    if (eur_try > 1.0) {
+                        snprintf(out_res, max_len, "Canli kur: 1 Dolar %.2f TL, 1 Euro %.2f TL.", usd_try, eur_try);
+                    } else {
+                        snprintf(out_res, max_len, "Canli kur: 1 Dolar %.2f TL.", usd_try);
+                    }
+                    ok = true;
+                }
+                if (j) cJSON_Delete(j);
+            }
+        } else if (strstr(low, "hava") || strstr(low, "sicaklik") || strstr(low, "derece")) {
+            if (tars_http_get_json("https://api.open-meteo.com/v1/forecast?latitude=41.0082&longitude=28.9784&current=temperature_2m,wind_speed_10m",
+                                   resp_buf, RESP_CAP, 5000)) {
+                cJSON* j = cJSON_Parse(resp_buf);
+                cJSON* cur = j ? cJSON_GetObjectItem(j, "current") : nullptr;
+                cJSON* temp = cur ? cJSON_GetObjectItem(cur, "temperature_2m") : nullptr;
+                cJSON* wind = cur ? cJSON_GetObjectItem(cur, "wind_speed_10m") : nullptr;
+                if (cJSON_IsNumber(temp)) {
+                    snprintf(out_res, max_len, "Istanbul canli hava: %.1f derece, ruzgar %.0f km/s.",
+                             temp->valuedouble, cJSON_IsNumber(wind) ? wind->valuedouble : 0.0);
+                    ok = true;
+                }
+                if (j) cJSON_Delete(j);
+            }
+        }
+    }
+
+    free(resp_buf);
+    if (!ok) {
+        snprintf(out_res, max_len, "Canli arama su an yanit vermedi.");
+    }
+    return ok;
+}
 
 // Deterministic Firmware Safety Gate: blocks LLM-hallucinated relay/power actions on casual chat!
 // (e.g. prevents "Merhaba" or "Bana fikra anlat" from EVER toggling lights or shutting down PC!)
@@ -697,6 +893,17 @@ static TarsActionOutcome tars_execute_single_action(const char* raw_item, const 
     }
     if (strcmp(cmd, "PC_SHUTDOWN_NOW") == 0) {
         strncpy(cmd, "PC_SHUTDOWN_SEC:5", sizeof(cmd) - 1);
+    } else if (strcmp(cmd, "PC_SHUTDOWN") == 0) {
+        strncpy(cmd, "PC_SHUTDOWN_SEC:30", sizeof(cmd) - 1);
+    } else if (strcmp(cmd, "PC_PAUSE") == 0 || strcmp(cmd, "PC_PLAY") == 0 ||
+               strcmp(cmd, "PC_PLAY_PAUSE") == 0 || strcmp(cmd, "PC_MEDIA_STOP") == 0 ||
+               strcmp(cmd, "MEDIA_PLAY_PAUSE") == 0 || strcmp(cmd, "MEDIA_PAUSE") == 0 ||
+               strcmp(cmd, "MEDIA_PLAY") == 0) {
+        strncpy(cmd, "PC_MEDIA_PLAY_PAUSE", sizeof(cmd) - 1);
+    } else if (strcmp(cmd, "PC_NEXT") == 0 || strcmp(cmd, "MEDIA_NEXT") == 0) {
+        strncpy(cmd, "PC_MEDIA_NEXT", sizeof(cmd) - 1);
+    } else if (strcmp(cmd, "PC_PREV") == 0 || strcmp(cmd, "MEDIA_PREV") == 0) {
+        strncpy(cmd, "PC_MEDIA_PREV", sizeof(cmd) - 1);
     }
 
     const char* p = cmd;
@@ -855,6 +1062,115 @@ static TarsActionOutcome tars_execute_single_action(const char* raw_item, const 
     } else if (strcmp(p, "HISTORY_CLEAR") == 0) {
         tars_clear_history();
         strncpy(out_badge, "SOHBET GECMISI TEMIZLENDI", max_badge - 1);
+    } else if (strncmp(p, "WEB_SEARCH:", 11) == 0) {
+        const char* q = p + 11;
+        while (*q == ' ') q++;
+        bool ok = tars_run_live_google_search(q, s_live_tool_result, sizeof(s_live_tool_result));
+        strncpy(out_badge, ok ? "GOOGLE ARAMA OK" : "GOOGLE ARAMA HATASI", max_badge - 1);
+    } else if (strncmp(p, "TIMER_SET:", 10) == 0) {
+        const char* arg = p + 10;
+        int sec = atoi(arg);
+        const char* sep = strchr(arg, '|');
+        const char* lbl = sep ? (sep + 1) : "Zamanlayici";
+        while (*lbl == ' ') lbl++;
+        bool ok = tars_alarms_add_timer(sec, lbl, s_live_tool_result, sizeof(s_live_tool_result));
+        strncpy(out_badge, ok ? "ZAMANLAYICI KURULDU" : "ZAMANLAYICI HATASI", max_badge - 1);
+    } else if (strncmp(p, "ALARM_SET:", 10) == 0) {
+        const char* arg = p + 10;
+        int hh = -1, mm = -1;
+        sscanf(arg, "%d:%d", &hh, &mm);
+        const char* sep = strchr(arg, '|');
+        const char* lbl = sep ? (sep + 1) : "Alarm";
+        while (*lbl == ' ') lbl++;
+        bool ok = tars_alarms_add_clock(hh, mm, lbl, s_live_tool_result, sizeof(s_live_tool_result));
+        strncpy(out_badge, ok ? "ALARM KURULDU" : "ALARM HATASI", max_badge - 1);
+    } else if (strcmp(p, "ALARM_LIST") == 0) {
+        tars_alarms_format_list(s_live_tool_result, sizeof(s_live_tool_result));
+        strncpy(out_badge, "ALARMLAR OKUNDU", max_badge - 1);
+    } else if (strncmp(p, "ALARM_CANCEL:", 13) == 0 || strcmp(p, "ALARM_CANCEL") == 0) {
+        const char* kw = (p[12] == ':') ? (p + 13) : "HEPSI";
+        tars_alarms_cancel(kw, s_live_tool_result, sizeof(s_live_tool_result));
+        strncpy(out_badge, "ALARM IPTAL EDILDI", max_badge - 1);
+    } else if (strcmp(p, "PHONE_FIND_START") == 0) {
+        if (ble_manager_is_connected()) {
+            ble_manager_send_media_command("FIND_PHONE_START");
+            snprintf(s_live_tool_result, sizeof(s_live_tool_result), "Telefonun alarmi caldiriliyor Eymen.");
+            strncpy(out_badge, "TELEFON CALDIRILIYOR", max_badge - 1);
+        } else {
+            snprintf(s_live_tool_result, sizeof(s_live_tool_result), "HATA: Telefon Bluetooth ile bagli degil.");
+            strncpy(out_badge, "TELEFON BAGLI DEGIL", max_badge - 1);
+        }
+    } else if (strcmp(p, "PHONE_FIND_STOP") == 0) {
+        if (ble_manager_is_connected()) {
+            ble_manager_send_media_command("FIND_PHONE_STOP");
+            snprintf(s_live_tool_result, sizeof(s_live_tool_result), "Telefon alarmi durduruldu.");
+            strncpy(out_badge, "TELEFON SUSTURULDU", max_badge - 1);
+        } else {
+            snprintf(s_live_tool_result, sizeof(s_live_tool_result), "HATA: Telefon Bluetooth ile bagli degil.");
+            strncpy(out_badge, "TELEFON BAGLI DEGIL", max_badge - 1);
+        }
+    } else if (strcmp(p, "PHONE_GET_NOTIFS") == 0) {
+        auto hist = AppNotificationsCustom::get_history();
+        if (hist.empty()) {
+            snprintf(s_live_tool_result, sizeof(s_live_tool_result), "Su an kayitli yeni bildirim yok.");
+            strncpy(out_badge, "BILDIRIM YOK", max_badge - 1);
+        } else {
+            size_t pos = (size_t)snprintf(s_live_tool_result, sizeof(s_live_tool_result), "Son bildirimler: ");
+            int limit = (hist.size() > 6) ? 6 : (int)hist.size();
+            for (int i = 0; i < limit && pos + 20 < sizeof(s_live_tool_result); i++) {
+                int w = snprintf(s_live_tool_result + pos, sizeof(s_live_tool_result) - pos,
+                                 "%d) %.24s: %.48s | ", i + 1, hist[i].sender.c_str(), hist[i].message.c_str());
+                if (w > 0) pos += (size_t)w;
+            }
+            snprintf(out_badge, max_badge - 1, "%d BILDIRIM OKUNDU", limit);
+        }
+    } else if (strcmp(p, "PHONE_CLEAR_NOTIFS") == 0) {
+        AppNotificationsCustom::clear_history();
+        snprintf(s_live_tool_result, sizeof(s_live_tool_result), "Bildirim gecmisi temizlendi.");
+        strncpy(out_badge, "BILDIRIMLER SILINDI", max_badge - 1);
+    } else if (strcmp(p, "PHONE_GET_BATTERY") == 0) {
+        if (!ble_manager_is_connected()) {
+            snprintf(s_live_tool_result, sizeof(s_live_tool_result), "HATA: Telefon Bluetooth ile bagli degil.");
+            strncpy(out_badge, "TELEFON BAGLI DEGIL", max_badge - 1);
+        } else {
+            ble_manager_request_phone_battery();
+            int pct = -1, age = 9999;
+            bool chg = false;
+            for (int w = 0; w < 9; w++) {
+                vTaskDelay(pdMS_TO_TICKS(50));
+                if (ble_manager_get_phone_battery(&pct, &chg, &age) && age <= 2) break;
+            }
+            if (ble_manager_get_phone_battery(&pct, &chg, &age)) {
+                snprintf(s_live_tool_result, sizeof(s_live_tool_result),
+                         "Telefon pili %%%d (%s).", pct, chg ? "Sarj oluyor" : "Pil kullanimda");
+                snprintf(out_badge, max_badge - 1, "TEL PIL: %%%d", pct);
+            } else {
+                snprintf(s_live_tool_result, sizeof(s_live_tool_result),
+                         "Telefon pil verisi henuz gelmedi. Telefon uygulamasini guncelleyip tekrar dene.");
+                strncpy(out_badge, "TEL PIL VERISI YOK", max_badge - 1);
+            }
+        }
+    } else if (strcmp(p, "PHONE_MEDIA_PLAY_PAUSE") == 0 || strcmp(p, "PHONE_MEDIA_NEXT") == 0 || strcmp(p, "PHONE_MEDIA_PREV") == 0) {
+        if (ble_manager_is_connected()) {
+            const char* bcmd = (strcmp(p, "PHONE_MEDIA_NEXT") == 0) ? "NEXT" :
+                               (strcmp(p, "PHONE_MEDIA_PREV") == 0) ? "PREV" : "PLAY_PAUSE";
+            ble_manager_send_media_command(bcmd);
+            snprintf(s_live_tool_result, sizeof(s_live_tool_result), "Telefon medyasi komutu gonderildi (%s).", bcmd);
+            strncpy(out_badge, "TEL MEDYA OK", max_badge - 1);
+        } else {
+            snprintf(s_live_tool_result, sizeof(s_live_tool_result), "HATA: Telefon Bluetooth ile bagli degil.");
+            strncpy(out_badge, "TELEFON BAGLI DEGIL", max_badge - 1);
+        }
+    } else if (strcmp(p, "VOICE_BARGE_ON") == 0) {
+        s_shared_voice_barge = true;
+        if (s_tars_instance) s_tars_instance->set_voice_barge_enabled(true);
+        snprintf(s_live_tool_result, sizeof(s_live_tool_result), "Ellersiz sesli soz kesme acildi.");
+        strncpy(out_badge, "SESLI KESME ACIK", max_badge - 1);
+    } else if (strcmp(p, "VOICE_BARGE_OFF") == 0) {
+        s_shared_voice_barge = false;
+        if (s_tars_instance) s_tars_instance->set_voice_barge_enabled(false);
+        snprintf(s_live_tool_result, sizeof(s_live_tool_result), "Ellersiz sesli soz kesme kapatildi.");
+        strncpy(out_badge, "SESLI KESME KAPALI", max_badge - 1);
     } else {
         return TARS_ACT_NONE;
     }
@@ -1488,7 +1804,7 @@ extern "C" void app_tars_handle_reply_from_ble(const char* payload) {
 // ============================================================================
 #define TARS_LIVE_RING_CAP           (512U * 1024U) // Power-of-2: 524,288 B = 10.92s @ 24kHz 16-bit PCM!
 #define TARS_LIVE_RING_MASK          (TARS_LIVE_RING_CAP - 1U)
-#define TARS_LIVE_PREBUF_BYTES       28800U         // 600ms jitter cushion (absorbs server burst pauses!)
+#define TARS_LIVE_PREBUF_BYTES       28800U         // 600ms crisp v6.0 jitter cushion (snappy & glitch-free!)
 #define TARS_LIVE_PREBUF_MIN_BYTES   9600U          // 200ms fallback if stream trickles slowly
 #define TARS_LIVE_PREBUF_MAX_WAIT_MS 1150           // Never wait longer than 1.15s after first real audio
 #define TARS_LIVE_SPK_CHUNK_BYTES    1920U          // 40ms (960 samples @ 24kHz) smooth DMA writes
@@ -1500,11 +1816,146 @@ struct TarsLiveAudioPipe {
     uint32_t tail;              // Monotonic consumer byte counter (atomic release/acquire)
     int64_t  first_audio_us;    // Timestamp of first real PCM bytes pushed
     bool     producer_done;     // Set when turnComplete arrives or recv ends
-    bool     abort_now;         // Set on Sustur / app close / screen sleep
+    bool     abort_now;         // Set on Sustur / app close / screen sleep / voice barge-in
     bool     spk_finished;      // Set by consumer right before vTaskDelete(NULL)
     uint32_t underruns;
     uint32_t total_played_bytes;
+    // Full-Duplex 24kHz Echo-Gated Voice Barge-In ("Dur / beni dinle")
+    esp_codec_dev_handle_t mic;
+    bool     enable_voice_barge;
+    bool     barge_stop;
+    bool     barge_finished;
+    bool     voice_barge_triggered;
+    bool     tool_busy;         // Pauses barge-in detection while a toolCall executes (never aborts tool responses!)
+    uint32_t spk_rms_hist[4];   // Last 4 x 40ms (160ms) TX speaker levels for DMA+acoustic latency compensation
+    uint32_t spk_hist_idx;
 };
+
+// Core-1 Low-Priority 24kHz Full-Duplex Echo-Gated Voice Barge-In Monitor (ZERO Core-0 Wi-Fi/TCP interference!)
+static void tars_barge_mic_task(void* pv) {
+    TarsLiveAudioPipe* pipe = (TarsLiveAudioPipe*)pv;
+    constexpr int BARGE_SAMPLES = 960; // 40ms @ 24kHz (25 Hz: half the RX DMA wakeups -> zero audio stutter!)
+    constexpr int BARGE_BYTES = BARGE_SAMPLES * 2;
+    int16_t* mbuf = (int16_t*)heap_caps_malloc(BARGE_BYTES, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (!mbuf) mbuf = (int16_t*)malloc(BARGE_BYTES);
+
+    if (pipe && pipe->mic && mbuf) {
+        uint64_t cal_mic_sum = 0;
+        uint64_t cal_spk_sum = 0;
+        uint32_t echo_ratio_q8 = 180; // True average ratio (~0.70x @ 24dB mic gain)
+        uint32_t ambient = 240;
+        int warmup_frames = 0;
+        int dbg_div = 0;
+        int hit_pause = 0;
+        int hit_over = 0;
+
+        // Flush 2 initial RX frames so ADC settle glitch never false-triggers
+        for (int w = 0; w < 2 && !__atomic_load_n(&pipe->barge_stop, __ATOMIC_ACQUIRE); w++) {
+            esp_codec_dev_read(pipe->mic, mbuf, BARGE_BYTES);
+        }
+
+        while (!__atomic_load_n(&pipe->barge_stop, __ATOMIC_ACQUIRE) &&
+               !__atomic_load_n(&pipe->abort_now, __ATOMIC_ACQUIRE)) {
+            if (esp_codec_dev_read(pipe->mic, mbuf, BARGE_BYTES) != 0) {
+                vTaskDelay(pdMS_TO_TICKS(10));
+                continue;
+            }
+            if (__atomic_load_n(&pipe->tool_busy, __ATOMIC_ACQUIRE)) {
+                hit_pause = 0;
+                hit_over = 0;
+                continue;
+            }
+            // DC-removed mean absolute amplitude
+            int64_t dc_sum = 0;
+            for (int i = 0; i < BARGE_SAMPLES; i++) dc_sum += mbuf[i];
+            int32_t dc = (int32_t)(dc_sum / BARGE_SAMPLES);
+            uint64_t abs_sum = 0;
+            for (int i = 0; i < BARGE_SAMPLES; i++) {
+                int32_t v = (int32_t)mbuf[i] - dc;
+                abs_sum += (uint64_t)((v < 0) ? -v : v);
+            }
+            uint32_t mic_rms = (uint32_t)(abs_sum / BARGE_SAMPLES);
+
+            // Max TX speaker loudness across last 160ms (absorbs 106ms I2S DMA + acoustic latency!)
+            uint32_t ref_spk = 0;
+            for (int k = 0; k < 4; k++) {
+                uint32_t s = __atomic_load_n(&pipe->spk_rms_hist[k], __ATOMIC_ACQUIRE);
+                if (s > ref_spk) ref_spk = s;
+            }
+
+            if (warmup_frames < 12) { // First 480ms: compute TRUE average acoustic echo ratio (never spikes!)
+                warmup_frames++;
+                if (ref_spk >= 600) {
+                    cal_mic_sum += mic_rms;
+                    cal_spk_sum += ref_spk;
+                    if (cal_spk_sum > 0) {
+                        uint32_t avg_q8 = (uint32_t)((cal_mic_sum * 256ULL) / cal_spk_sum);
+                        if (avg_q8 < 90U) avg_q8 = 90U;
+                        if (avg_q8 > 340U) avg_q8 = 340U;
+                        echo_ratio_q8 = avg_q8;
+                    }
+                } else {
+                    ambient = (ambient * 3U + mic_rms) / 4U;
+                }
+                continue;
+            }
+
+            if (ref_spk < 1200) {
+                // Case A: Natural pause/dip between TARS words -> crisp speech detection!
+                uint32_t p_thresh = ambient * 2U + 450U;
+                if (p_thresh < 1150U) p_thresh = 1150U;
+                if ((++dbg_div % 15) == 0) {
+                    ESP_LOGI(TAG, "[BARGE] pause mic=%lu thr=%lu ref=%lu rq8=%lu",
+                             (unsigned long)mic_rms, (unsigned long)p_thresh, (unsigned long)ref_spk, (unsigned long)echo_ratio_q8);
+                }
+                if (mic_rms > p_thresh) {
+                    hit_pause++;
+                    if (hit_pause >= 3) { // 120ms sustained human voice in pause
+                        ESP_LOGI(TAG, "VOICE BARGE-IN (pause)! mic=%lu thr=%lu ref_spk=%lu",
+                                 (unsigned long)mic_rms, (unsigned long)p_thresh, (unsigned long)ref_spk);
+                        __atomic_store_n(&pipe->voice_barge_triggered, true, __ATOMIC_RELEASE);
+                        __atomic_store_n(&pipe->abort_now, true, __ATOMIC_RELEASE);
+                        break;
+                    }
+                } else {
+                    hit_pause = 0;
+                    ambient = (ambient * 15U + mic_rms) / 16U;
+                }
+                hit_over = 0;
+            } else {
+                // Case B: Speaking directly OVER loud TARS playback -> calibrated average echo-gate!
+                uint32_t expected = (ref_spk * echo_ratio_q8) >> 8;
+                uint32_t o_thresh = (expected * 135U) / 100U + 800U;
+                if (o_thresh < 1800U) o_thresh = 1800U;
+                if ((++dbg_div % 15) == 0) {
+                    ESP_LOGI(TAG, "[BARGE] over mic=%lu exp=%lu thr=%lu ref=%lu rq8=%lu",
+                             (unsigned long)mic_rms, (unsigned long)expected, (unsigned long)o_thresh,
+                             (unsigned long)ref_spk, (unsigned long)echo_ratio_q8);
+                }
+                if (mic_rms > o_thresh) {
+                    hit_over++;
+                    if (hit_over >= 3) { // 120ms sustained voice over TARS
+                        ESP_LOGI(TAG, "VOICE BARGE-IN (over-speech)! mic=%lu exp=%lu thr=%lu ref_spk=%lu rq8=%lu",
+                                 (unsigned long)mic_rms, (unsigned long)expected, (unsigned long)o_thresh,
+                                 (unsigned long)ref_spk, (unsigned long)echo_ratio_q8);
+                        __atomic_store_n(&pipe->voice_barge_triggered, true, __ATOMIC_RELEASE);
+                        __atomic_store_n(&pipe->abort_now, true, __ATOMIC_RELEASE);
+                        break;
+                    }
+                } else {
+                    hit_over = 0;
+                }
+                hit_pause = 0;
+            }
+        }
+    }
+
+    if (mbuf) free(mbuf);
+    if (pipe) {
+        __atomic_store_n(&pipe->barge_finished, true, __ATOMIC_RELEASE);
+    }
+    vTaskDelete(nullptr);
+}
 
 static inline uint32_t tars_live_pipe_avail(const TarsLiveAudioPipe* p) {
     uint32_t h = __atomic_load_n(&p->head, __ATOMIC_ACQUIRE);
@@ -1577,6 +2028,8 @@ static void tars_live_spk_task(void* pv) {
 
     bool spk_locked = false;
     bool spk_open = false;
+    bool barge_mic_open = false;
+    bool barge_task_spawned = false;
 
     if (pipe && pcm_chunk && spk_codec_dev) {
         // 1. Jitter Pre-Buffer Wait: accumulate 600ms (or full short reply) BEFORE opening speaker!
@@ -1594,7 +2047,7 @@ static void tars_live_spk_task(void* pv) {
             vTaskDelay(pdMS_TO_TICKS(10));
         }
 
-        // 2. Open ES8311 @ native 24kHz ONLY if real audio arrived and not aborted
+        // 2. Open ES8311 @ native 24kHz (+ optional Full-Duplex ES7210 @ 24kHz for hands-free Voice Barge-In!)
         if (!__atomic_load_n(&pipe->abort_now, __ATOMIC_ACQUIRE) && tars_live_pipe_avail(pipe) >= 4) {
             if (bsp_audio_lock(500)) {
                 spk_locked = true;
@@ -1609,6 +2062,30 @@ static void tars_live_spk_task(void* pv) {
                     esp_codec_dev_set_out_vol(spk_codec_dev, TARS_LIVE_SPK_VOL);
                     bsp_audio_power_amp_enable(true);
                     spk_open = true;
+
+                    if (pipe->enable_voice_barge && pipe->mic) {
+                        esp_codec_dev_sample_info_t mic24_fs = {
+                            .bits_per_sample = 16,
+                            .channel = 1,
+                            .channel_mask = 0,
+                            .sample_rate = 24000,
+                            .mclk_multiple = 256,
+                        };
+                        if (esp_codec_dev_open(pipe->mic, &mic24_fs) == ESP_OK) {
+                            esp_codec_dev_set_in_gain(pipe->mic, 24.0); // Responsive wrist-distance gain without clipping!
+                            barge_mic_open = true;
+                            pipe->barge_stop = false;
+                            pipe->barge_finished = false;
+                            // Pin to Core 1 Priority 2 (NEVER interferes with Core-0 Wi-Fi/TCP or Core-1 Prio-5 Speaker!)
+                            if (xTaskCreatePinnedToCore(tars_barge_mic_task, "tars_barge", 2560, pipe, 2, nullptr, 1) == pdPASS) {
+                                barge_task_spawned = true;
+                            } else {
+                                pipe->barge_finished = true;
+                            }
+                        } else {
+                            ESP_LOGW(TAG, "Full-duplex 24kHz mic open skipped (fallback half-duplex)");
+                        }
+                    }
                 }
             }
         }
@@ -1640,13 +2117,15 @@ static void tars_live_spk_task(void* pv) {
                     }
                 }
 
-                // Drive live TARS monolith & wake pill equalizer in sync with actual voice loudness!
+                // Drive live TARS monolith & wake pill equalizer AND echo-gate reference in sync!
                 uint32_t sum_abs = 0;
                 for (size_t i = 0; i < ns; i += 4) {
                     int32_t v = pcm_chunk[i];
                     sum_abs += (uint32_t)((v < 0) ? -v : v);
                 }
                 int mean = (ns >= 4) ? (int)(sum_abs / (ns / 4)) : 0;
+                __atomic_store_n(&pipe->spk_rms_hist[pipe->spk_hist_idx & 3U], (uint32_t)mean, __ATOMIC_RELEASE);
+                pipe->spk_hist_idx++;
                 int lvl = (mean * 100) / 7500;
                 if (lvl < 18) lvl = 18;
                 if (lvl > 100) lvl = 100;
@@ -1670,6 +2149,8 @@ static void tars_live_spk_task(void* pv) {
                     pipe->total_played_bytes += (uint32_t)got;
                 }
                 // Flush 120ms trailing silence so 106ms I2S hardware DMA finishes outputting final word!
+                __atomic_store_n(&pipe->spk_rms_hist[pipe->spk_hist_idx & 3U], 0U, __ATOMIC_RELEASE);
+                pipe->spk_hist_idx++;
                 memset(pcm_chunk, 0, TARS_LIVE_SPK_CHUNK_BYTES);
                 for (int s = 0; s < 3 && !__atomic_load_n(&pipe->abort_now, __ATOMIC_ACQUIRE); s++) {
                     esp_codec_dev_write(spk_codec_dev, pcm_chunk, (int)TARS_LIVE_SPK_CHUNK_BYTES);
@@ -1705,6 +2186,16 @@ static void tars_live_spk_task(void* pv) {
         }
     }
 
+    // Stop & join Full-Duplex barge-in monitor BEFORE closing RX & TX codecs cleanly!
+    if (barge_task_spawned && pipe) {
+        __atomic_store_n(&pipe->barge_stop, true, __ATOMIC_RELEASE);
+        for (int w = 0; w < 40 && !__atomic_load_n(&pipe->barge_finished, __ATOMIC_ACQUIRE); w++) {
+            vTaskDelay(pdMS_TO_TICKS(10));
+        }
+    }
+    if (barge_mic_open && pipe && pipe->mic) {
+        esp_codec_dev_close(pipe->mic);
+    }
     if (spk_open && spk_codec_dev) {
         esp_codec_dev_close(spk_codec_dev);
         bsp_audio_power_amp_enable(false);
@@ -1764,6 +2255,19 @@ static bool tars_extract_sub_text(const char* json, const char* key_quoted, char
     }
     cJSON_Delete(obj);
     return ok;
+}
+
+// Strict JSON boolean key check: matches `"key": true` right after the key (NEVER falsely matches `"resumable": true`!)
+static bool tars_json_bool_true(const char* json, const char* key_quoted) {
+    if (!json || !key_quoted) return false;
+    const char* k = strstr(json, key_quoted);
+    if (!k) return false;
+    const char* p = k + strlen(key_quoted);
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (*p != ':') return false;
+    p++;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    return (strncmp(p, "true", 4) == 0);
 }
 
 // Zero-allocation fast-path audio extractor: decodes all inlineData audio/pcm parts straight into 512KB ring buffer!
@@ -1827,10 +2331,15 @@ static bool tars_ws_write_all(esp_tls_t* tls, const uint8_t* data, size_t len) {
         ssize_t w = esp_tls_conn_write(tls, data + sent, len - sent);
         if (w > 0) {
             sent += (size_t)w;
-        } else if (w == ESP_TLS_ERR_SSL_WANT_WRITE || w == ESP_TLS_ERR_SSL_WANT_READ) {
-            if ((esp_timer_get_time() - t0) > 6000000LL) return false;
+        } else if (w == ESP_TLS_ERR_SSL_WANT_WRITE || w == ESP_TLS_ERR_SSL_WANT_READ || w == -0x6800 ||
+                   errno == EAGAIN || errno == EWOULDBLOCK) {
+            if ((esp_timer_get_time() - t0) > 8000000LL) {
+                ESP_LOGW(TAG, "WS write timeout (%u/%u B)", (unsigned)sent, (unsigned)len);
+                return false;
+            }
             vTaskDelay(pdMS_TO_TICKS(5));
         } else {
+            ESP_LOGW(TAG, "WS write failed w=%d errno=%d (%u/%u B)", (int)w, errno, (unsigned)sent, (unsigned)len);
             return false;
         }
     }
@@ -1847,6 +2356,9 @@ static bool tars_ws_read_exact(esp_tls_t* tls, uint8_t* out, size_t len, int tim
         if (ap) {
             if (s_tars_manual_toggle) {
                 __atomic_store_n(&ap->abort_now, true, __ATOMIC_RELEASE);
+            }
+            if (__atomic_load_n(&ap->voice_barge_triggered, __ATOMIC_ACQUIRE)) {
+                return false; // Instant <180ms wake out of WS recv on hands-free voice barge-in!
             }
             if (!__atomic_load_n(&ap->spk_finished, __ATOMIC_ACQUIRE)) {
                 int64_t now_us = esp_timer_get_time();
@@ -1867,12 +2379,14 @@ static bool tars_ws_read_exact(esp_tls_t* tls, uint8_t* out, size_t len, int tim
                 if (esp_timer_get_time() >= deadline) return false;
                 continue;
             }
+            ESP_LOGW(TAG, "WS read EOF (got=%u/%u)", (unsigned)got, (unsigned)len);
             return false;
         } else {
             if (errno == EAGAIN || errno == EWOULDBLOCK) {
                 if (esp_timer_get_time() >= deadline) return false;
                 continue;
             }
+            ESP_LOGW(TAG, "WS read error r=%d errno=%d (got=%u/%u)", (int)r, errno, (unsigned)got, (unsigned)len);
             return false;
         }
     }
@@ -1966,7 +2480,7 @@ static bool tars_ws_recv_message(esp_tls_t* tls, char* out_buf, size_t cap, size
             keep = (plen < avail) ? (size_t)plen : avail;
         }
         if (keep > 0) {
-            if (!tars_ws_read_exact(tls, (uint8_t*)(out_buf + total), keep, 5000)) return false;
+            if (!tars_ws_read_exact(tls, (uint8_t*)(out_buf + total), keep, 10000)) return false;
             if (masked) {
                 for (size_t i = 0; i < keep; i++) out_buf[total + i] ^= mkey[i & 3u];
             }
@@ -1975,7 +2489,7 @@ static bool tars_ws_recv_message(esp_tls_t* tls, char* out_buf, size_t cap, size
         uint64_t rem = plen - keep;
         while (rem > 0) {
             size_t ch = (rem > sizeof(drain)) ? sizeof(drain) : (size_t)rem;
-            if (!tars_ws_read_exact(tls, drain, ch, 5000)) return false;
+            if (!tars_ws_read_exact(tls, drain, ch, 10000)) return false;
             rem -= ch;
         }
 
@@ -1990,70 +2504,119 @@ static bool tars_ws_recv_message(esp_tls_t* tls, char* out_buf, size_t cap, size
 
 static esp_tls_t* tars_ws_connect_gemini(const char* api_key) {
     const char* host = "generativelanguage.googleapis.com";
-    esp_tls_cfg_t cfg = {};
-    cfg.crt_bundle_attach = esp_crt_bundle_attach;
-    cfg.timeout_ms = 8000;
+    tls_keep_alive_cfg_t ka = {
+        .keep_alive_enable = true,
+        .keep_alive_idle = 15,
+        .keep_alive_interval = 5,
+        .keep_alive_count = 3,
+    };
 
-    esp_tls_t* tls = esp_tls_init();
-    if (!tls) return nullptr;
+    for (int attempt = 1; attempt <= 2; attempt++) {
+        if (!tars_live_session_active() || !wifi_manager_is_connected()) return nullptr;
+        display_manager_reset_timer();
 
-    int ret = esp_tls_conn_new_sync(host, (int)strlen(host), 443, &cfg, tls);
-    if (ret != 1) {
-        ESP_LOGW(TAG, "Gemini Live TLS connect failed (ret=%d)", ret);
-        esp_tls_conn_destroy(tls);
-        return nullptr;
-    }
+        esp_tls_cfg_t cfg = {};
+        cfg.crt_bundle_attach = esp_crt_bundle_attach;
+        cfg.timeout_ms = 12000;
+        cfg.keep_alive_cfg = &ka;
 
-    int sockfd = -1;
-    if (esp_tls_get_conn_sockfd(tls, &sockfd) == ESP_OK && sockfd >= 0) {
-        int one = 1;
-        setsockopt(sockfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-        struct timeval tv = { .tv_sec = 0, .tv_usec = 180000 }; // Fast 180ms poll for responsive Sustur/abort
-        setsockopt(sockfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-        struct timeval stv = { .tv_sec = 4, .tv_usec = 0 };
-        setsockopt(sockfd, SOL_SOCKET, SO_SNDTIMEO, &stv, sizeof(stv));
-    }
-
-    uint8_t rnd[16];
-    esp_fill_random(rnd, sizeof(rnd));
-    unsigned char ws_key[32] = {0};
-    size_t ws_key_len = 0;
-    mbedtls_base64_encode(ws_key, sizeof(ws_key) - 1, &ws_key_len, rnd, sizeof(rnd));
-
-    char req[512];
-    int rlen = snprintf(req, sizeof(req),
-                        "GET /ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=%s HTTP/1.1\r\n"
-                        "Host: %s\r\n"
-                        "Upgrade: websocket\r\n"
-                        "Connection: Upgrade\r\n"
-                        "Sec-WebSocket-Key: %s\r\n"
-                        "Sec-WebSocket-Version: 13\r\n\r\n",
-                        api_key, host, (const char*)ws_key);
-    if (rlen <= 0 || !tars_ws_write_all(tls, (const uint8_t*)req, (size_t)rlen)) {
-        esp_tls_conn_destroy(tls);
-        return nullptr;
-    }
-
-    // Read HTTP Upgrade response headers until \r\n\r\n
-    char hdr[512] = {0};
-    size_t hlen = 0;
-    while (hlen + 1 < sizeof(hdr)) {
-        uint8_t ch = 0;
-        if (!tars_ws_read_exact(tls, &ch, 1, 6000)) {
-            esp_tls_conn_destroy(tls);
+        esp_tls_t* tls = esp_tls_init();
+        if (!tls) {
+            ESP_LOGE(TAG, "esp_tls_init OOM (INT=%u DMA=%u PSRAM=%u)",
+                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_DMA),
+                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
             return nullptr;
         }
-        hdr[hlen++] = (char)ch;
-        hdr[hlen] = '\0';
-        if (hlen >= 4 && strcmp(hdr + hlen - 4, "\r\n\r\n") == 0) break;
+
+        int64_t t0 = esp_timer_get_time();
+        int ret = esp_tls_conn_new_sync(host, (int)strlen(host), 443, &cfg, tls);
+        display_manager_reset_timer();
+        if (ret != 1) {
+            esp_tls_error_handle_t eh = nullptr;
+            int tls_code = 0, tls_flags = 0;
+            esp_err_t esp_err = ESP_OK;
+            if (esp_tls_get_error_handle(tls, &eh) == ESP_OK && eh) {
+                esp_err = esp_tls_get_and_clear_last_error(eh, &tls_code, &tls_flags);
+            }
+            ESP_LOGW(TAG, "Gemini Live TLS connect failed (try %d/2, %dms, ret=%d, esp=0x%x, mbed=-0x%x, errno=%d, RSSI=%d, INT=%u DMA=%u)",
+                     attempt, (int)((esp_timer_get_time() - t0) / 1000LL), ret, (unsigned)esp_err,
+                     (unsigned)(tls_code < 0 ? -tls_code : tls_code), errno, wifi_manager_get_rssi(),
+                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_DMA));
+            esp_tls_conn_destroy(tls);
+            if (attempt == 1 && tars_live_session_active() && wifi_manager_is_connected()) {
+                vTaskDelay(pdMS_TO_TICKS(400));
+                continue;
+            }
+            return nullptr;
+        }
+
+        int sockfd = -1;
+        if (esp_tls_get_conn_sockfd(tls, &sockfd) == ESP_OK && sockfd >= 0) {
+            int one = 1;
+            setsockopt(sockfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+            struct timeval tv = { .tv_sec = 0, .tv_usec = 180000 }; // Fast 180ms poll for responsive Sustur/abort
+            setsockopt(sockfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+            struct timeval stv = { .tv_sec = 6, .tv_usec = 0 };
+            setsockopt(sockfd, SOL_SOCKET, SO_SNDTIMEO, &stv, sizeof(stv));
+        }
+
+        uint8_t rnd[16];
+        esp_fill_random(rnd, sizeof(rnd));
+        unsigned char ws_key[32] = {0};
+        size_t ws_key_len = 0;
+        mbedtls_base64_encode(ws_key, sizeof(ws_key) - 1, &ws_key_len, rnd, sizeof(rnd));
+
+        char req[512];
+        int rlen = snprintf(req, sizeof(req),
+                            "GET /ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=%s HTTP/1.1\r\n"
+                            "Host: %s\r\n"
+                            "Upgrade: websocket\r\n"
+                            "Connection: Upgrade\r\n"
+                            "Sec-WebSocket-Key: %s\r\n"
+                            "Sec-WebSocket-Version: 13\r\n\r\n",
+                            api_key, host, (const char*)ws_key);
+        if (rlen <= 0 || !tars_ws_write_all(tls, (const uint8_t*)req, (size_t)rlen)) {
+            ESP_LOGW(TAG, "Gemini Live WS upgrade write failed (try %d/2)", attempt);
+            esp_tls_conn_destroy(tls);
+            if (attempt == 1 && tars_live_session_active() && wifi_manager_is_connected()) {
+                vTaskDelay(pdMS_TO_TICKS(400));
+                continue;
+            }
+            return nullptr;
+        }
+
+        // Read HTTP Upgrade response headers until \r\n\r\n
+        char hdr[512] = {0};
+        size_t hlen = 0;
+        bool hdr_ok = true;
+        while (hlen + 1 < sizeof(hdr)) {
+            uint8_t ch = 0;
+            if (!tars_ws_read_exact(tls, &ch, 1, 8000)) {
+                hdr_ok = false;
+                break;
+            }
+            hdr[hlen++] = (char)ch;
+            hdr[hlen] = '\0';
+            if (hlen >= 4 && strcmp(hdr + hlen - 4, "\r\n\r\n") == 0) break;
+        }
+        if (!hdr_ok || !strstr(hdr, " 101 ")) {
+            ESP_LOGW(TAG, "Gemini Live WS upgrade rejected (try %d/2): %.120s", attempt, hdr);
+            esp_tls_conn_destroy(tls);
+            if (attempt == 1 && tars_live_session_active() && wifi_manager_is_connected()) {
+                vTaskDelay(pdMS_TO_TICKS(400));
+                continue;
+            }
+            return nullptr;
+        }
+        ESP_LOGI(TAG, "Gemini Live WebSocket upgraded (HTTP 101, try %d, %dms, RSSI=%d dBm, INT=%u DMA=%u)!",
+                 attempt, (int)((esp_timer_get_time() - t0) / 1000LL), wifi_manager_get_rssi(),
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_DMA));
+        return tls;
     }
-    if (!strstr(hdr, " 101 ")) {
-        ESP_LOGW(TAG, "Gemini Live WS upgrade rejected: %.120s", hdr);
-        esp_tls_conn_destroy(tls);
-        return nullptr;
-    }
-    ESP_LOGI(TAG, "Gemini Live WebSocket upgraded (HTTP 101)!");
-    return tls;
+    return nullptr;
 }
 
 enum TarsLiveExitReason {
@@ -2071,6 +2634,17 @@ static TarsLiveExitReason tars_run_gemini_live_session(esp_codec_dev_handle_t mi
 
     if (!tars_live_session_active()) return TARS_LIVE_EXIT_STOP;
 
+    // Prevent 5s default screen sleep from killing Triple-Tap Wi-Fi/TLS handshake on weak room Wi-Fi!
+    uint32_t saved_disp_timeout = display_manager_get_timeout();
+    if (is_wake_window && saved_disp_timeout < 30000) {
+        display_manager_set_timeout(30000);
+    }
+    auto restore_wake_timeout = [&]() {
+        if (is_wake_window) {
+            display_manager_set_timeout(saved_disp_timeout >= 5000 ? saved_disp_timeout : 5000);
+        }
+    };
+
     auto ui_connecting = [&](const char* wake_hdr, const char* wake_body, const char* app_hdr, const char* app_user, const char* app_badge) {
         if (is_wake_window) {
             s_wake_vis_state = TARS_VIS_THINK;
@@ -2082,19 +2656,32 @@ static TarsLiveExitReason tars_run_gemini_live_session(esp_codec_dev_handle_t mi
         }
     };
 
-    ui_connecting("TARS CANLI // BAGLANIYOR", "Gemini 3.1 Live aciliyor...",
-                  "CANLI // WI-FI & GEMINI BAGLANIYOR", "Gemini 3.1 Live oturumu baslatiliyor...",
+    ui_connecting("TARS CANLI // BAGLANIYOR", "Wi-Fi ve Gemini Live aciliyor...",
+                  "CANLI // WI-FI & GEMINI BAGLANIYOR", "Wi-Fi & Gemini 3.1 Live baglaniyor...",
                   "MOD: SAF GEMINI 3.1 LIVE");
 
-    // Ensure Home Wi-Fi is connected
+    // Ensure Home Wi-Fi is connected (up to 12s with live status + 1 auto-retrigger for weak-signal rooms!)
     if (!wifi_manager_is_connected()) {
         if (!wifi_manager_is_active()) wifi_manager_start_async();
         else if (wifi_manager_get_state() == WIFI_STATE_IDLE || wifi_manager_get_state() == WIFI_STATE_FAILED) wifi_manager_connect_default_async();
-        for (int w = 0; w < 35 && !wifi_manager_is_connected() && tars_live_session_active(); w++) {
+        bool retriggered = false;
+        for (int w = 0; w < 60 && !wifi_manager_is_connected() && tars_live_session_active(); w++) {
             display_manager_reset_timer();
+            wifi_state_t wst = wifi_manager_get_state();
+            if (!retriggered && w >= 10 && w < 42 && (wst == WIFI_STATE_OFF || wst == WIFI_STATE_FAILED)) {
+                retriggered = true;
+                ESP_LOGW(TAG, "Wi-Fi dropped during wait (state=%d) -> auto-retriggering STA connect!", (int)wst);
+                wifi_manager_connect_default_async();
+            }
+            if (w > 0 && (w % 10) == 0 && !is_wake_window && s_tars_instance) {
+                char wmsg[64];
+                snprintf(wmsg, sizeof(wmsg), "CANLI // WI-FI ARANIYOR (%dsn)...", (w * 200) / 1000);
+                s_tars_instance->update_ui_state(wmsg, 0x38BDF8, 0, nullptr, nullptr, nullptr);
+            }
             vTaskDelay(pdMS_TO_TICKS(200));
         }
         if (!wifi_manager_is_connected()) {
+            restore_wake_timeout();
             if (is_wake_window) {
                 s_wake_vis_state = TARS_VIS_IDLE;
                 s_wake_countdown_active = false;
@@ -2116,9 +2703,9 @@ static TarsLiveExitReason tars_run_gemini_live_session(esp_codec_dev_handle_t mi
     wifi_manager_mark_activity();
     wifi_manager_set_turbo(true);
 
-    // Allocate PSRAM workspace for live WebSocket + 512KB jitter-free 24kHz PCM ring (~695 KB PSRAM, 0 Internal SRAM!)
+    // Allocate PSRAM workspace for live WebSocket + 512KB jitter-free 24kHz PCM ring (~700 KB PSRAM, 0 Internal SRAM!)
     constexpr size_t WS_RX_CAP = 98304;  // 96 KB (fits huge 40-60 KB Gemini audio bursts cleanly)
-    constexpr size_t WS_TX_CAP = 12288;  // 12 KB (fits rich setup prompt with memory + 6-turn history + tools!)
+    constexpr size_t WS_TX_CAP = 14336;  // 14 KB (fits rich setup prompt with memory + 6-turn history + alarms + tools!)
     constexpr size_t PCM_OUT_CAP = 65536;
     char* ws_rx = (char*)heap_caps_malloc(WS_RX_CAP, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     uint8_t* ws_tx = (uint8_t*)heap_caps_malloc(WS_TX_CAP, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
@@ -2131,6 +2718,7 @@ static TarsLiveExitReason tars_run_gemini_live_session(esp_codec_dev_handle_t mi
     if (!ws_rx || !ws_tx || !pcm_out || !ring_buf || !b64_buf || !audio_json || !chunk64) {
         free(ws_rx); free(ws_tx); free(pcm_out); free(ring_buf); free(b64_buf); free(audio_json); free(chunk64);
         wifi_manager_set_turbo(false);
+        restore_wake_timeout();
         return TARS_LIVE_EXIT_ERROR;
     }
 
@@ -2139,6 +2727,7 @@ static TarsLiveExitReason tars_run_gemini_live_session(esp_codec_dev_handle_t mi
     if (!tls) {
         free(ws_rx); free(ws_tx); free(pcm_out); free(ring_buf); free(b64_buf); free(audio_json); free(chunk64);
         wifi_manager_set_turbo(false);
+        restore_wake_timeout();
         if (is_wake_window) {
             update_wake_pill_ui("TARS // BAGLANTI HATASI", "Gemini Live sunucusuna ulasilamadi.", 0xF87171, true);
             vTaskDelay(pdMS_TO_TICKS(1800));
@@ -2151,13 +2740,27 @@ static TarsLiveExitReason tars_run_gemini_live_session(esp_codec_dev_handle_t mi
         return TARS_LIVE_EXIT_ERROR;
     }
 
-    // Build Gemini 3.1 Flash Live setup: live Date/Day/Time/Bat/Steps + 7d step log + 20-item Memory + 6-turn History!
+    // Build Gemini 3.1 Flash Live setup: live Date/Day/Time/Bat/PhoneBat/Steps + 7d step log + Alarms + 20-item Memory + 6-turn History!
     int humor = s_tars_instance ? s_tars_instance->get_humor() : 75;
     const char* voice_name = kTarsVoices[(s_shared_voice_idx >= 0 && s_shared_voice_idx < 5) ? s_shared_voice_idx : 0];
     int bat = bsp_battery_get_percent();
     uint32_t steps = pedometer_get_steps();
     char step_hist[160] = {0};
     pedometer_format_recent_history(step_hist, sizeof(step_hist));
+    char alm_blk[220] = {0};
+    tars_alarms_format_prompt(alm_blk, sizeof(alm_blk));
+    char phone_blk[80] = {0};
+    if (ble_manager_is_connected()) {
+        int pbat = -1, page = 0;
+        bool pchg = false;
+        if (ble_manager_get_phone_battery(&pbat, &pchg, &page)) {
+            snprintf(phone_blk, sizeof(phone_blk), ", Telefon=Bagli(Pil=%%%d%s)", pbat, pchg ? " Sarj" : "");
+        } else {
+            snprintf(phone_blk, sizeof(phone_blk), ", Telefon=Bagli");
+        }
+    } else {
+        snprintf(phone_blk, sizeof(phone_blk), ", Telefon=BagliDegil");
+    }
     struct tm ti = {};
     rtc_get_time(&ti);
     static const char* kTrDays[7] = { "Pazar", "Pazartesi", "Sali", "Carsamba", "Persembe", "Cuma", "Cumartesi" };
@@ -2169,15 +2772,15 @@ static TarsLiveExitReason tars_run_gemini_live_session(esp_codec_dev_handle_t mi
     char* hist_blk = (char*)heap_caps_calloc(1, 1536, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (hist_blk) tars_format_history_prompt(hist_blk, 1536);
 
-    char* sys_inst = (char*)heap_caps_malloc(5120, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    char* sys_inst = (char*)heap_caps_malloc(6144, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (sys_inst) {
-        snprintf(sys_inst, 5120,
+        snprintf(sys_inst, 6144,
                  "Sen Interstellar filmindeki TARS'sin. Sahibin Eymen'in akilli saatindeki gercek zamanli sesli asistansin. "
-                 "Mizah=%%%d, Durustluk=%%90. Canli Bilgi: Tarih=%02d.%02d.%04d %s, Saat=%02d:%02d, Pil=%%%d, BugunAdim=%u%s.%s%s\n"
+                 "Mizah=%%%d, Durustluk=%%90. Canli Bilgi: Tarih=%02d.%02d.%04d %s, Saat=%02d:%02d, Pil=%%%d%s, BugunAdim=%u%s%s.%s%s\n"
                  "Turkce, dogal, samimi, zeki ve KISA (1-2 cumle) konus. "
-                 "Kullanici salon isigi, bilgisayar (PC), televizyon (TV), tema veya kalici hafiza (unutma/kaydet/sil/gecmisi temizle) komutu verdiginde MUTLAKA watch_action aracini uygun komut koduyla cagir. Normal sohbette arac cagirma.",
-                 humor, ti.tm_mday, ti.tm_mon + 1, ti.tm_year + 1900, day_str, ti.tm_hour, ti.tm_min, bat, (unsigned)steps,
-                 step_hist, mem_blk ? mem_blk : "", hist_blk ? hist_blk : "");
+                 "Guncel bilgi (hava/kur/skor/haber), zamanlayici/alarm, telefon, salon isigi, PC, TV veya kalici hafiza komutlarinda watch_action aracini cagir ve sonucu alinca hemen 1 kisa cumleyle durustce yanitla. Normal sohbette arac cagirma.",
+                 humor, ti.tm_mday, ti.tm_mon + 1, ti.tm_year + 1900, day_str, ti.tm_hour, ti.tm_min, bat, phone_blk,
+                 (unsigned)steps, step_hist, alm_blk, mem_blk ? mem_blk : "", hist_blk ? hist_blk : "");
     }
     if (mem_blk) free(mem_blk);
     if (hist_blk) free(hist_blk);
@@ -2196,6 +2799,10 @@ static TarsLiveExitReason tars_run_gemini_live_session(esp_codec_dev_handle_t mi
     cJSON_AddStringToObject(pvcfg, "voiceName", voice_name);
     cJSON_AddObjectToObject(setup, "outputAudioTranscription");
     cJSON_AddObjectToObject(setup, "inputAudioTranscription");
+    // Deterministic manual turn control (activityStart / activityEnd): Gemini NEVER cuts Eymen off mid-sentence!
+    cJSON* ric = cJSON_AddObjectToObject(setup, "realtimeInputConfig");
+    cJSON* aad = cJSON_AddObjectToObject(ric, "automaticActivityDetection");
+    cJSON_AddBoolToObject(aad, "disabled", true);
 
     cJSON* si = cJSON_AddObjectToObject(setup, "systemInstruction");
     cJSON* sparts = cJSON_AddArrayToObject(si, "parts");
@@ -2209,19 +2816,22 @@ static TarsLiveExitReason tars_run_gemini_live_session(esp_codec_dev_handle_t mi
     cJSON* fdecls = cJSON_AddArrayToObject(t0, "functionDeclarations");
     cJSON* fd = cJSON_CreateObject();
     cJSON_AddStringToObject(fd, "name", "watch_action");
-    cJSON_AddStringToObject(fd, "description", "Salon isigi, bilgisayar, TV, mod veya kalici hafiza komutu calistirir.");
+    cJSON_AddStringToObject(fd, "description", "Canli Google arama, zamanlayici/alarm, telefon koprusu, salon isigi, PC, TV veya kalici hafiza komutu calistirir.");
     cJSON* fparams = cJSON_AddObjectToObject(fd, "parameters");
     cJSON_AddStringToObject(fparams, "type", "OBJECT");
     cJSON* fprops = cJSON_AddObjectToObject(fparams, "properties");
     cJSON* pcmd = cJSON_AddObjectToObject(fprops, "command");
     cJSON_AddStringToObject(pcmd, "type", "STRING");
     cJSON_AddStringToObject(pcmd, "description",
-        "Tam komut kodu: SALON_ON, SALON_OFF, SALON_TOGGLE, PC_GET_STATS, PC_WAKE, PC_SLEEP, PC_LOCK, PC_SCREEN_OFF, "
-        "PC_SHUTDOWN_SEC:<sn>, PC_SHUTDOWN_CANCEL, PC_MEDIA_PLAY_PAUSE, PC_MEDIA_NEXT, PC_MEDIA_PREV, PC_VOL_UP, PC_VOL_DOWN, "
-        "PC_VOL_MUTE, PC_VOL_SET:<0-100>, PC_OPEN_APP:<ad>, PC_CLOSE_APP:<ad>, PC_YOUTUBE_PLAY:<sorgu>, PC_GOOGLE_SEARCH:<sorgu>, "
+        "Tam komut kodu: WEB_SEARCH:<guncel Google arama sorgusu>, TIMER_SET:<saniye>|<etiket>, ALARM_SET:<HH:MM>|<etiket>, "
+        "ALARM_LIST, ALARM_CANCEL:<etiket veya HEPSI>, PHONE_FIND_START, PHONE_FIND_STOP, PHONE_GET_NOTIFS, PHONE_CLEAR_NOTIFS, "
+        "PHONE_GET_BATTERY, PHONE_MEDIA_PLAY_PAUSE, PHONE_MEDIA_NEXT, PHONE_MEDIA_PREV, VOICE_BARGE_ON, VOICE_BARGE_OFF, "
+        "SALON_ON, SALON_OFF, SALON_TOGGLE, PC_GET_STATS, PC_WAKE, PC_SLEEP, PC_LOCK, PC_SCREEN_OFF, PC_SHUTDOWN_SEC:<sn>, "
+        "PC_SHUTDOWN_CANCEL, PC_MEDIA_PLAY_PAUSE, PC_MEDIA_NEXT, PC_MEDIA_PREV, PC_VOL_UP, PC_VOL_DOWN, PC_VOL_MUTE, "
+        "PC_VOL_SET:<0-100>, PC_OPEN_APP:<ad>, PC_CLOSE_APP:<ad>, PC_YOUTUBE_PLAY:<sorgu>, PC_GOOGLE_SEARCH:<sorgu>, "
         "PC_MODE_GAME, PC_MODE_STUDY, PC_MODE_MOVIE, PC_MODE_BREAK, TV_POWER, TV_PLAY_PAUSE, TV_VOL_UP, TV_VOL_DOWN, TV_MUTE, "
-        "TV_OPEN_YOUTUBE, TV_OPEN_NETFLIX, TV_YOUTUBE_PLAY:<sorgu>, MEM_SAVE:<kisa bilgi>, MEM_FORGET:<anahtar>, HISTORY_CLEAR, "
-        "TARS_TURBO_ON, TARS_TURBO_OFF, HUMOR_SET:<0-100>");
+        "TV_OPEN_YOUTUBE, TV_OPEN_NETFLIX, TV_YOUTUBE_PLAY:<sorgu>, MEM_SAVE:<kisa bilgi>, MEM_FORGET:<anahtar>, "
+        "HISTORY_CLEAR, TARS_TURBO_ON, TARS_TURBO_OFF, HUMOR_SET:<0-100>");
     cJSON* freq = cJSON_AddArrayToObject(fparams, "required");
     cJSON_AddItemToArray(freq, cJSON_CreateString("command"));
     cJSON_AddItemToArray(fdecls, fd);
@@ -2238,8 +2848,10 @@ static TarsLiveExitReason tars_run_gemini_live_session(esp_codec_dev_handle_t mi
             if (tars_ws_recv_message(tls, ws_rx, WS_RX_CAP, &rlen, &rop, ws_tx, WS_TX_CAP, 8000) &&
                 (rop == 1 || rop == 2) && strstr(ws_rx, "setupComplete") != nullptr) {
                 setup_ok = true;
-                ESP_LOGI(TAG, "Gemini 3.1 Live setupComplete in %dms (voice=%s, wake=%d, hist=%d, mem=%d)!",
-                         (int)((esp_timer_get_time() - t_conn) / 1000), voice_name, (int)is_wake_window, s_hist_count, s_mem_count);
+                ESP_LOGI(TAG, "Gemini 3.1 Live setupComplete in %dms (voice=%s, wake=%d, hist=%d, mem=%d, RSSI=%d, stk_hwm=%u)!",
+                         (int)((esp_timer_get_time() - t_conn) / 1000), voice_name, (int)is_wake_window,
+                         s_hist_count, s_mem_count, wifi_manager_get_rssi(),
+                         (unsigned)uxTaskGetStackHighWaterMark(nullptr));
             } else {
                 ESP_LOGW(TAG, "Gemini Live setup failed (op=%u, len=%u, msg='%.120s')", rop, (unsigned)rlen, ws_rx);
             }
@@ -2251,6 +2863,7 @@ static TarsLiveExitReason tars_run_gemini_live_session(esp_codec_dev_handle_t mi
         esp_tls_conn_destroy(tls);
         free(ws_rx); free(ws_tx); free(pcm_out); free(ring_buf); free(b64_buf); free(audio_json); free(chunk64);
         wifi_manager_set_turbo(false);
+        restore_wake_timeout();
         if (is_wake_window) {
             update_wake_pill_ui("TARS // KURULUM HATASI", "Canli oturum baslatilamadi.", 0xF87171, true);
             vTaskDelay(pdMS_TO_TICKS(1600));
@@ -2392,6 +3005,13 @@ static TarsLiveExitReason tars_run_gemini_live_session(esp_codec_dev_handle_t mi
                                                              "Canli ses akiyor...", nullptr, nullptr);
                         }
 
+                        // Explicit activityStart so Gemini buffers 100% of Eymen's sentence until activityEnd!
+                        const char* act_start = "{\"realtimeInput\":{\"activityStart\":{}}}";
+                        if (!tars_ws_send_frame(tls, 0x1, (const uint8_t*)act_start, strlen(act_start), ws_tx, WS_TX_CAP)) {
+                            session_alive = false;
+                            break;
+                        }
+
                         // Flush 192ms pre-roll live right away!
                         int start_slot = (preroll_filled < TARS_PREROLL_FRAMES) ? 0 : preroll_idx;
                         for (int f = 0; f < preroll_filled && session_alive; f++) {
@@ -2429,11 +3049,13 @@ static TarsLiveExitReason tars_run_gemini_live_session(esp_codec_dev_handle_t mi
                     chunk_fill = 0;
                 }
 
-                uint32_t silence_thresh = noise_floor + 220;
-                uint32_t rel_thresh = max_speech_energy / 5;
-                if (rel_thresh > 1100) rel_thresh = 1100;
+                // Balanced v6.0-snappy Turkish VAD: fast response WITHOUT cutting off soft syllables!
+                uint32_t silence_thresh = noise_floor + 190;
+                uint32_t rel_thresh = max_speech_energy / 7;
+                if (rel_thresh > 600) rel_thresh = 600;
                 if (rel_thresh > silence_thresh) silence_thresh = rel_thresh;
-                if (silence_thresh < 340) silence_thresh = 340;
+                if (silence_thresh < 320) silence_thresh = 320;
+                if (silence_thresh > 720) silence_thresh = 720;
                 if (mean_abs < silence_thresh) silent_frames++;
                 else silent_frames = 0;
 
@@ -2447,11 +3069,12 @@ static TarsLiveExitReason tars_run_gemini_live_session(esp_codec_dev_handle_t mi
                     }
                 }
 
-                int stop_sil = (rec_ms < 1400) ? 24 : (rec_ms < 3500) ? 18 : 15;
+                // Snappy v6.0 conversational cadence: 0.83s early, 0.67s mid, 0.54s long sentence!
+                int stop_sil = (rec_ms < 1400) ? 26 : (rec_ms < 4000) ? 21 : 17;
                 bool manual_fin = s_tars_manual_toggle;
                 if (manual_fin) s_tars_manual_toggle = false;
 
-                if (silent_frames >= stop_sil || rec_ms >= 22000 || manual_fin) {
+                if (silent_frames >= stop_sil || rec_ms >= 25000 || manual_fin) {
                     if (chunk_fill > 0 && session_alive) {
                         send_pcm_chunk(chunk64, (size_t)(chunk_fill * TARS_FRAME_SAMPLES));
                     }
@@ -2466,12 +3089,16 @@ static TarsLiveExitReason tars_run_gemini_live_session(esp_codec_dev_handle_t mi
         bsp_audio_unlock();
 
         if (!session_alive || !tars_live_session_active() || !speech_started || total_streamed_samples < 4096) {
+            if (speech_started && session_alive && tars_live_session_active()) {
+                const char* act_end_abort = "{\"realtimeInput\":{\"activityEnd\":{}}}";
+                tars_ws_send_frame(tls, 0x1, (const uint8_t*)act_end_abort, strlen(act_end_abort), ws_tx, WS_TX_CAP);
+            }
             if (is_wake_window) break;
             continue;
         }
 
-        // Tell Gemini user finished speaking -> triggers ~540ms native voice reply!
-        const char* end_msg = "{\"realtimeInput\":{\"audioStreamEnd\":true}}";
+        // Explicit activityEnd -> triggers deterministic ~500ms native voice reply with 100% of Eymen's sentence!
+        const char* end_msg = "{\"realtimeInput\":{\"activityEnd\":{}}}";
         if (!tars_ws_send_frame(tls, 0x1, (const uint8_t*)end_msg, strlen(end_msg), ws_tx, WS_TX_CAP)) {
             session_alive = false;
             break;
@@ -2488,13 +3115,16 @@ static TarsLiveExitReason tars_run_gemini_live_session(esp_codec_dev_handle_t mi
             s_tars_instance->update_ui_state("CANLI // TARS YANITLIYOR...", 0xFFA000, 0, nullptr, nullptr, nullptr, LV_SYMBOL_STOP " Kes & Dinle");
         }
 
-        // ---- PHASE 2: ZERO-STUTTER PRODUCER-CONSUMER 24kHz PCM VOICE + TOOLS + TRANSCRIPTS + BARGE-IN ----
+        // ---- PHASE 2: ZERO-STUTTER PRODUCER-CONSUMER 24kHz PCM VOICE + FULL-DUPLEX BARGE-IN + TOOLS ----
         TarsLiveAudioPipe audio_pipe = {};
         audio_pipe.ring = ring_buf;
+        audio_pipe.mic = mic;
+        audio_pipe.enable_voice_barge = s_shared_voice_barge;
+        audio_pipe.barge_finished = true;
         s_active_live_pipe = &audio_pipe;
 
         bool spk_task_spawned = (xTaskCreatePinnedToCore(
-            tars_live_spk_task, "tars_live_spk", 4096, &audio_pipe, 5, nullptr, 1) == pdPASS);
+            tars_live_spk_task, "tars_live_spk", 3584, &audio_pipe, 5, nullptr, 1) == pdPASS);
         if (!spk_task_spawned) {
             audio_pipe.spk_finished = true;
             ESP_LOGE(TAG, "Failed to spawn tars_live_spk task!");
@@ -2519,11 +3149,20 @@ static TarsLiveExitReason tars_run_gemini_live_session(esp_codec_dev_handle_t mi
         s_tars_manual_toggle = false;
 
         while (session_alive && tars_live_session_active()) {
-            if (s_tars_manual_toggle && !user_barge_in) {
+            bool voice_cut = __atomic_load_n(&audio_pipe.voice_barge_triggered, __ATOMIC_ACQUIRE);
+            if ((s_tars_manual_toggle || voice_cut) && !user_barge_in) {
                 user_barge_in = true;
                 barge_in_start_us = esp_timer_get_time();
                 __atomic_store_n(&audio_pipe.abort_now, true, __ATOMIC_RELEASE);
-                ESP_LOGI(TAG, "Instant BARGE-IN (<40ms speaker cut) triggered by user!");
+                if (voice_cut) {
+                    bsp_vibrate_pulse(30);
+                    if (is_wake_window) {
+                        update_wake_pill_ui("TARS // SOZ KESILDI", "Seni dinliyorum Eymen...", 0x00E5FF, true);
+                    } else if (s_tars_instance) {
+                        s_tars_instance->update_ui_state("SESLI KESME // DINLIYOR...", 0x00E5FF, 0, nullptr, nullptr, "SOZ KESILDI (FULL-DUPLEX)");
+                    }
+                }
+                ESP_LOGI(TAG, "Instant BARGE-IN (<40ms speaker cut, voice=%d)!", (int)voice_cut);
             }
             if (user_barge_in && (esp_timer_get_time() - barge_in_start_us) > 700000LL) {
                 // Server is still streaming old turn after 700ms -> fast reconnect guarantees 0 stale audio!
@@ -2536,7 +3175,17 @@ static TarsLiveExitReason tars_run_gemini_live_session(esp_codec_dev_handle_t mi
             uint8_t mop = 0;
             int recv_to = user_barge_in ? 500 : 20000;
             if (!tars_ws_recv_message(tls, ws_rx, WS_RX_CAP, &mlen, &mop, ws_tx, WS_TX_CAP, recv_to)) {
-                if (user_barge_in) {
+                bool vcut_now = __atomic_load_n(&audio_pipe.voice_barge_triggered, __ATOMIC_ACQUIRE);
+                if (user_barge_in || vcut_now || s_tars_manual_toggle) {
+                    if (vcut_now && !user_barge_in) {
+                        bsp_vibrate_pulse(30);
+                        if (is_wake_window) {
+                            update_wake_pill_ui("TARS // SOZ KESILDI", "Seni dinliyorum Eymen...", 0x00E5FF, true);
+                        } else if (s_tars_instance) {
+                            s_tars_instance->update_ui_state("SESLI KESME // DINLIYOR...", 0x00E5FF, 0, nullptr, nullptr, "SOZ KESILDI (FULL-DUPLEX)");
+                        }
+                    }
+                    user_barge_in = true;
                     exit_reason = TARS_LIVE_EXIT_RECONNECT;
                 } else {
                     ESP_LOGW(TAG, "Gemini Live WS recv timeout/disconnect");
@@ -2552,7 +3201,7 @@ static TarsLiveExitReason tars_run_gemini_live_session(esp_codec_dev_handle_t mi
             if (mop != 1 && mop != 2) continue;
             total_ws_bytes += mlen;
 
-            if (s_tars_manual_toggle && !user_barge_in) {
+            if ((s_tars_manual_toggle || __atomic_load_n(&audio_pipe.voice_barge_triggered, __ATOMIC_ACQUIRE)) && !user_barge_in) {
                 user_barge_in = true;
                 barge_in_start_us = esp_timer_get_time();
                 __atomic_store_n(&audio_pipe.abort_now, true, __ATOMIC_RELEASE);
@@ -2597,6 +3246,10 @@ static TarsLiveExitReason tars_run_gemini_live_session(esp_codec_dev_handle_t mi
                     cJSON* tc = cJSON_GetObjectItem(msg, "toolCall");
                     cJSON* fcs = tc ? cJSON_GetObjectItem(tc, "functionCalls") : nullptr;
                     if (cJSON_IsArray(fcs)) {
+                        __atomic_store_n(&audio_pipe.tool_busy, true, __ATOMIC_RELEASE);
+                        display_manager_reset_timer();
+                        int64_t t_tool_start = esp_timer_get_time();
+
                         cJSON* tr_root = cJSON_CreateObject();
                         cJSON* tr_wrap = cJSON_AddObjectToObject(tr_root, "toolResponse");
                         cJSON* fresps = cJSON_AddArrayToObject(tr_wrap, "functionResponses");
@@ -2610,25 +3263,58 @@ static TarsLiveExitReason tars_run_gemini_live_session(esp_codec_dev_handle_t mi
                             cJSON* jcmd = jargs ? cJSON_GetObjectItem(jargs, "command") : nullptr;
 
                             char act_badge[64] = {0};
-                            char result_str[192] = "OK";
+                            char result_str[448] = "HATA: Bos veya gecersiz komut";
                             s_live_pc_telemetry[0] = '\0';
+                            s_live_tool_result[0] = '\0';
 
                             if (cJSON_IsString(jcmd) && jcmd->valuestring[0]) {
-                                ESP_LOGI(TAG, "Gemini Live TOOL_CALL: %s", jcmd->valuestring);
-                                TarsActionOutcome oc = tars_execute_single_action(jcmd->valuestring, nullptr, act_badge, sizeof(act_badge));
-                                if (oc == TARS_ACT_PC_UNREACHABLE) {
-                                    snprintf(result_str, sizeof(result_str), "HATA: Bilgisayara ulasilamadi");
-                                } else if (oc == TARS_ACT_TV_UNREACHABLE) {
-                                    snprintf(result_str, sizeof(result_str), "HATA: Televizyona ulasilamadi");
+                                const char* cmd_str = jcmd->valuestring;
+                                ESP_LOGI(TAG, "Gemini Live TOOL_CALL: %s", cmd_str);
+                                if (strncmp(cmd_str, "WEB_SEARCH:", 11) == 0 || strncmp(cmd_str, "web_search:", 11) == 0) {
+                                    if (is_wake_window) {
+                                        update_wake_pill_ui("TARS // GOOGLE ARANIYOR", "Canli web verisi aliniyor...", 0x38BDF8, true);
+                                    } else if (s_tars_instance) {
+                                        s_tars_instance->set_visual_state(TARS_VIS_THINK, 0);
+                                        s_tars_instance->update_ui_state("CANLI // GOOGLE ARANIYOR...", 0x38BDF8, 0, nullptr, nullptr, "WEB ARAMA CALISIYOR...");
+                                    }
+                                }
+                                bool pc_unr = false, tv_unr = false;
+                                bool ran = false;
+                                if (strchr(cmd_str, ';') != nullptr || strchr(cmd_str, '\n') != nullptr) {
+                                    ran = tars_fire_action_tag(cmd_str, nullptr, act_badge, sizeof(act_badge), &pc_unr, &tv_unr);
+                                } else {
+                                    TarsActionOutcome oc = tars_execute_single_action(cmd_str, nullptr, act_badge, sizeof(act_badge));
+                                    ran = (oc != TARS_ACT_NONE);
+                                    pc_unr = (oc == TARS_ACT_PC_UNREACHABLE);
+                                    tv_unr = (oc == TARS_ACT_TV_UNREACHABLE);
+                                }
+                                display_manager_reset_timer();
+
+                                if (pc_unr) {
+                                    snprintf(result_str, sizeof(result_str),
+                                             "HATA: Bilgisayar su an kapali veya UZ_PC_Agent calismiyor (%s:5000 erisilemedi). Eymen'e bilgisayarin kapali/erisilemez oldugunu kisa ve net soyle.",
+                                             pc_control_get_cached_ip());
+                                } else if (tv_unr) {
+                                    snprintf(result_str, sizeof(result_str),
+                                             "HATA: Televizyon su an kapali veya agda erisilemiyor. Eymen'e TV'nin kapali/erisilemez oldugunu kisa ve net soyle.");
+                                } else if (!ran) {
+                                    ESP_LOGW(TAG, "Gemini Live TOOL_CALL unknown/ignored command: '%s'", cmd_str);
+                                    snprintf(result_str, sizeof(result_str),
+                                             "HATA: Bilinmeyen komut kodu '%s'. Eymen'e bu komutu calistiramadigini soyle.", cmd_str);
+                                } else if (s_live_tool_result[0]) {
+                                    snprintf(result_str, sizeof(result_str), "%s", s_live_tool_result);
                                 } else if (s_live_pc_telemetry[0]) {
                                     snprintf(result_str, sizeof(result_str), "PC Canli Durum: %s", s_live_pc_telemetry);
                                 } else if (act_badge[0]) {
-                                    snprintf(result_str, sizeof(result_str), "%s", act_badge);
+                                    snprintf(result_str, sizeof(result_str), "BASARILI: %s", act_badge);
+                                } else {
+                                    snprintf(result_str, sizeof(result_str), "BASARILI");
                                 }
+
                                 if (act_badge[0]) {
                                     if (is_wake_window) {
                                         snprintf(wake_hdr_live, sizeof(wake_hdr_live), "EYLEM: %.48s", act_badge);
-                                        update_wake_pill_ui(wake_hdr_live, nullptr, 0x00E676, true);
+                                        update_wake_pill_ui(wake_hdr_live, nullptr, (pc_unr || tv_unr) ? 0xFFA000 : 0x00E676, true);
                                     } else if (s_tars_instance) {
                                         char full_b[80];
                                         snprintf(full_b, sizeof(full_b), "EYLEM: %.56s", act_badge);
@@ -2646,12 +3332,19 @@ static TarsLiveExitReason tars_run_gemini_live_session(esp_codec_dev_handle_t mi
                         }
                         char* tr_str = cJSON_PrintUnformatted(tr_root);
                         cJSON_Delete(tr_root);
+                        bool sent_ok = false;
                         if (tr_str) {
-                            if (!tars_ws_send_frame(tls, 0x1, (const uint8_t*)tr_str, strlen(tr_str), ws_tx, WS_TX_CAP)) {
+                            sent_ok = tars_ws_send_frame(tls, 0x1, (const uint8_t*)tr_str, strlen(tr_str), ws_tx, WS_TX_CAP);
+                            if (!sent_ok) {
                                 session_alive = false;
                             }
                             free(tr_str);
                         }
+                        int tool_ms = (int)((esp_timer_get_time() - t_tool_start) / 1000LL);
+                        ESP_LOGI(TAG, "TOOL_RESP sent (%dms, ok=%d, nf=%d)", tool_ms, (int)sent_ok, nf);
+                        if (ttfa_ms < 0) t_turn_end = esp_timer_get_time();
+                        __atomic_store_n(&audio_pipe.tool_busy, false, __ATOMIC_RELEASE);
+                        display_manager_reset_timer();
                     }
                     cJSON_Delete(msg);
                 }
@@ -2691,10 +3384,8 @@ static TarsLiveExitReason tars_run_gemini_live_session(esp_codec_dev_handle_t mi
                 }
             }
 
-            // 4. Turn Complete / Interrupted -> flush remaining text & let Core-1 speaker finish draining smoothly!
-            const char* tc_pos = strstr(ws_rx, "\"turnComplete\"");
-            const char* int_pos = strstr(ws_rx, "\"interrupted\"");
-            if ((tc_pos && strstr(tc_pos, "true") != nullptr) || (int_pos && strstr(int_pos, "true") != nullptr)) {
+            // 4. Turn Complete / Interrupted -> strict boolean match (NEVER falsely matches "resumable": true!)
+            if (tars_json_bool_true(ws_rx, "\"turnComplete\"") || tars_json_bool_true(ws_rx, "\"interrupted\"")) {
                 saw_turn_complete = true;
                 if (is_wake_window) {
                     if (out_tr_utf8[0]) {
@@ -2724,10 +3415,12 @@ static TarsLiveExitReason tars_run_gemini_live_session(esp_codec_dev_handle_t mi
             __atomic_store_n(&audio_pipe.abort_now, true, __ATOMIC_RELEASE);
         }
         while (!__atomic_load_n(&audio_pipe.spk_finished, __ATOMIC_ACQUIRE)) {
-            if (!tars_live_session_active() || s_tars_manual_toggle) {
-                if (s_tars_manual_toggle) {
+            bool vcut = __atomic_load_n(&audio_pipe.voice_barge_triggered, __ATOMIC_ACQUIRE);
+            if (!tars_live_session_active() || s_tars_manual_toggle || vcut) {
+                if ((s_tars_manual_toggle || vcut) && !user_barge_in) {
                     user_barge_in = true;
-                    ESP_LOGI(TAG, "Instant BARGE-IN during tail playback -> jumping straight to mic!");
+                    if (vcut) bsp_vibrate_pulse(30);
+                    ESP_LOGI(TAG, "Instant BARGE-IN during tail playback (voice=%d) -> jumping straight to mic!", (int)vcut);
                 }
                 __atomic_store_n(&audio_pipe.abort_now, true, __ATOMIC_RELEASE);
             }
@@ -2770,6 +3463,7 @@ static TarsLiveExitReason tars_run_gemini_live_session(esp_codec_dev_handle_t mi
     esp_tls_conn_destroy(tls);
     free(ws_rx); free(ws_tx); free(pcm_out); free(ring_buf); free(b64_buf); free(audio_json); free(chunk64);
     wifi_manager_set_turbo(false);
+    restore_wake_timeout();
 
     if (is_wake_window) {
         update_wake_pill_ui(nullptr, nullptr, 0, false);
@@ -2851,11 +3545,11 @@ static void tars_worker_loop(void* pv) {
 
 static void ensure_tars_worker(void) {
     if (s_tars_task == nullptr) {
-        // 16KB INTERNAL SRAM stack for rock-solid NVS + Wi-Fi + Persistent mbedTLS + chained inline SSE actions
+        // 10KB INTERNAL SRAM stack (all large WS/PCM/JSON buffers live in PSRAM -> saves +6KB SRAM for Wi-Fi+TLS!)
         xTaskCreatePinnedToCoreWithCaps(
             tars_worker_loop,
             "tars_wrk",
-            16384,
+            10240,
             nullptr,
             4,
             &s_tars_task,
@@ -2957,12 +3651,14 @@ AppTars* AppTars::get_instance() {
 AppTars::AppTars()
     : esp_brookesia::systems::phone::App("TARS", &icon_voice_recorder, true),
       _bg_obj(nullptr), _btn_back(nullptr), _title_label(nullptr), _params_label(nullptr),
-      _btn_tone(nullptr), _btn_tone_label(nullptr), _monolith_img(nullptr), _status_label(nullptr),
+      _btn_tone(nullptr), _btn_tone_label(nullptr), _btn_barge(nullptr), _btn_barge_label(nullptr),
+      _monolith_img(nullptr), _status_label(nullptr),
       _dialog_card(nullptr), _user_label(nullptr), _tars_label(nullptr), _action_badge(nullptr),
       _btn_turbo(nullptr), _btn_turbo_label(nullptr), _btn_voice(nullptr), _btn_voice_label(nullptr),
       _btn_humor(nullptr), _btn_humor_label(nullptr),
       _btn_test(nullptr), _btn_test_label(nullptr), _anim_timer(nullptr),
       _humor_pct(75), _honesty_pct(90), _monolith_tone(0), _monolith_style(0), _voice_idx(0),
+      _voice_barge_enabled(false),
       _turbo_mode(false), _vis_state(TARS_VIS_IDLE), _live_mic_pct(0),
       _reply_anim_until_us(0), _cached_bat_pct(100), _cached_charging(false),
       _last_bat_check_us(0), _anim_frame(0), _idle_skip_div(0) {
@@ -2983,11 +3679,13 @@ void AppTars::load_ui_prefs() {
         if (nvs_get_i32(h, "ui_style", &v) == ESP_OK && v >= 0 && v < 3) _monolith_style = (int)v;
         if (nvs_get_i32(h, "humor_pct", &v) == ESP_OK && v >= 0 && v <= 100) _humor_pct = (int)v;
         if (nvs_get_i32(h, "voice_idx", &v) == ESP_OK && v >= 0 && v < 5) _voice_idx = (int)v;
+        if (nvs_get_i32(h, "vbarge2", &v) == ESP_OK) _voice_barge_enabled = (v != 0);
         nvs_close(h);
     }
     s_shared_ui_tone = _monolith_tone;
     s_shared_ui_style = _monolith_style;
     s_shared_voice_idx = _voice_idx;
+    s_shared_voice_barge = _voice_barge_enabled;
     s_shared_prefs_loaded = true;
 }
 
@@ -2995,6 +3693,7 @@ void AppTars::save_ui_prefs() {
     s_shared_ui_tone = _monolith_tone;
     s_shared_ui_style = _monolith_style;
     s_shared_voice_idx = _voice_idx;
+    s_shared_voice_barge = _voice_barge_enabled;
     s_shared_prefs_loaded = true;
     nvs_handle_t h;
     if (nvs_open("tars_cfg", NVS_READWRITE, &h) == ESP_OK) {
@@ -3002,8 +3701,27 @@ void AppTars::save_ui_prefs() {
         nvs_set_i32(h, "ui_style", _monolith_style);
         nvs_set_i32(h, "humor_pct", _humor_pct);
         nvs_set_i32(h, "voice_idx", _voice_idx);
+        nvs_set_i32(h, "vbarge2", _voice_barge_enabled ? 1 : 0);
         nvs_commit(h);
         nvs_close(h);
+    }
+}
+
+void AppTars::toggle_voice_barge() {
+    _voice_barge_enabled = !_voice_barge_enabled;
+    save_ui_prefs();
+    apply_theme_chrome();
+    update_ui_state(nullptr, 0, -1, nullptr, nullptr,
+                    _voice_barge_enabled ? "SESLI KESME ACIK (FULL-DUPLEX)" : "SESLI KESME KAPALI (SADECE DOKUN)");
+    bsp_vibrate_pulse(30);
+}
+
+void AppTars::set_voice_barge_enabled(bool enabled) {
+    _voice_barge_enabled = enabled;
+    save_ui_prefs();
+    if (_bg_obj && bsp_display_lock(100)) {
+        if (_bg_obj) apply_theme_chrome();
+        bsp_display_unlock();
     }
 }
 
@@ -3071,6 +3789,14 @@ void AppTars::apply_theme_chrome() {
         if (_btn_tone_label) {
             lv_label_set_text(_btn_tone_label, kTarsPalettes[_monolith_tone].name);
             lv_obj_set_style_text_color(_btn_tone_label, lv_color_hex(pal.fg), 0);
+        }
+    }
+    if (_btn_barge) {
+        lv_obj_set_style_bg_color(_btn_barge, lv_color_hex(_voice_barge_enabled ? 0x052E16 : 0x0D1017), 0);
+        lv_obj_set_style_border_color(_btn_barge, lv_color_hex(_voice_barge_enabled ? 0x22C55E : 0x475569), 0);
+        if (_btn_barge_label) {
+            lv_label_set_text(_btn_barge_label, _voice_barge_enabled ? "SES:ON" : "SES:OFF");
+            lv_obj_set_style_text_color(_btn_barge_label, lv_color_hex(_voice_barge_enabled ? 0x86EFAC : 0x94A3B8), 0);
         }
     }
     if (_monolith_img) {
@@ -3492,12 +4218,31 @@ bool AppTars::run() {
                           kTarsStyleNames[_monolith_style], _humor_pct, _cached_bat_pct);
     lv_obj_align(_params_label, LV_ALIGN_TOP_LEFT, 68, 36);
 
-    // Top-right Tone Switcher Button (Titanyum Beyaz -> Buz Celik -> Amber -> Yesil)
+    // Top-right Full-Duplex Voice Barge-In Toggle (SES:ON / SES:OFF) + Tone Switcher Pill
+    _btn_barge = lv_obj_create(_bg_obj);
+    lv_obj_add_flag(_btn_barge, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_clear_flag(_btn_barge, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_style_pad_all(_btn_barge, 0, 0);
+    lv_obj_set_size(_btn_barge, 68, 34);
+    lv_obj_align(_btn_barge, LV_ALIGN_TOP_RIGHT, -96, 15);
+    lv_obj_set_style_radius(_btn_barge, 8, 0);
+    lv_obj_set_style_border_width(_btn_barge, 2, 0);
+    lv_obj_set_style_shadow_width(_btn_barge, 0, 0);
+    lv_obj_add_event_cb(_btn_barge, [](lv_event_t* e) {
+        AppTars* self = (AppTars*)lv_event_get_user_data(e);
+        if (self) self->toggle_voice_barge();
+    }, LV_EVENT_CLICKED, this);
+
+    _btn_barge_label = lv_label_create(_btn_barge);
+    lv_obj_set_style_text_font(_btn_barge_label, &lv_font_montserrat_12, 0);
+    lv_label_set_text(_btn_barge_label, _voice_barge_enabled ? "SES:ON" : "SES:OFF");
+    lv_obj_center(_btn_barge_label);
+
     _btn_tone = lv_obj_create(_bg_obj);
     lv_obj_add_flag(_btn_tone, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_clear_flag(_btn_tone, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_style_pad_all(_btn_tone, 0, 0);
-    lv_obj_set_size(_btn_tone, 84, 34);
+    lv_obj_set_size(_btn_tone, 72, 34);
     lv_obj_align(_btn_tone, LV_ALIGN_TOP_RIGHT, -18, 15);
     lv_obj_set_style_radius(_btn_tone, 8, 0);
     lv_obj_set_style_bg_color(_btn_tone, lv_color_hex(0x0D1017), 0);
@@ -3691,6 +4436,8 @@ bool AppTars::close() {
         _params_label = nullptr;
         _btn_tone = nullptr;
         _btn_tone_label = nullptr;
+        _btn_barge = nullptr;
+        _btn_barge_label = nullptr;
         _monolith_img = nullptr;
         _status_label = nullptr;
         _dialog_card = nullptr;

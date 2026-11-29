@@ -5,8 +5,11 @@
 #include "freertos/task.h"
 #include "freertos/queue.h"
 #include <sys/socket.h>
+#include <sys/select.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <errno.h>
 #include <unistd.h>
 #include <string.h>
@@ -23,6 +26,67 @@ static const char* TAG = "PC_CTRL";
 #define PC_HTTP_PORT      5000
 #define PC_DISCOVER_PORT  5001
 #define ESPHOME_SALON_IP  "192.168.1.102"
+
+// Fast non-blocking TCP connect with strict select() timeout!
+// CRITICAL on ESP-IDF LwIP: SO_SNDTIMEO does NOT bound blocking connect(), which otherwise hangs >60s
+// when PC/ESPHome is powered off (CONFIG_LWIP_TCP_SYNMAXRTX=12) and kills Gemini Live WebSocket!
+static int lan_connect_with_timeout(const char* ip, uint16_t port, int connect_timeout_ms, int io_timeout_ms) {
+    int sock = socket(AF_INET, SOCK_STREAM, IPPROTO_IP);
+    if (sock < 0) return -1;
+
+    struct sockaddr_in dst = {};
+    dst.sin_family = AF_INET;
+    dst.sin_port = htons(port);
+    dst.sin_addr.s_addr = inet_addr(ip);
+
+    int flags = fcntl(sock, F_GETFL, 0);
+    if (flags >= 0) {
+        fcntl(sock, F_SETFL, flags | O_NONBLOCK);
+    }
+
+    int rc = connect(sock, (struct sockaddr*)&dst, sizeof(dst));
+    if (rc != 0) {
+        if (errno != EINPROGRESS && errno != EALREADY) {
+            close(sock);
+            return -1;
+        }
+        fd_set wfds, efds;
+        FD_ZERO(&wfds);
+        FD_ZERO(&efds);
+        FD_SET(sock, &wfds);
+        FD_SET(sock, &efds);
+        struct timeval tv = {
+            .tv_sec = connect_timeout_ms / 1000,
+            .tv_usec = (connect_timeout_ms % 1000) * 1000
+        };
+        int sel = select(sock + 1, nullptr, &wfds, &efds, &tv);
+        if (sel <= 0) {
+            errno = (sel == 0) ? ETIMEDOUT : errno;
+            close(sock);
+            return -1;
+        }
+        int so_err = 0;
+        socklen_t err_len = sizeof(so_err);
+        if (getsockopt(sock, SOL_SOCKET, SO_ERROR, &so_err, &err_len) != 0 || so_err != 0) {
+            errno = so_err ? so_err : ECONNREFUSED;
+            close(sock);
+            return -1;
+        }
+    }
+
+    if (flags >= 0) {
+        fcntl(sock, F_SETFL, flags & ~O_NONBLOCK);
+    }
+    int one = 1;
+    setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    struct timeval io_tv = {
+        .tv_sec = io_timeout_ms / 1000,
+        .tv_usec = (io_timeout_ms % 1000) * 1000
+    };
+    setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &io_tv, sizeof(io_tv));
+    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &io_tv, sizeof(io_tv));
+    return sock;
+}
 
 // DESKTOP-948UKTL Ethernet MAC: 50:EB:F6:B9:A5:83
 static const uint8_t s_pc_mac[6] = { 0x50, 0xEB, 0xF6, 0xB9, 0xA5, 0x83 };
@@ -51,21 +115,10 @@ bool pc_control_esphome(const char* path) {
     }
 
     wifi_manager_mark_activity();
-    struct sockaddr_in dest_addr = {};
-    dest_addr.sin_addr.s_addr = inet_addr(ESPHOME_SALON_IP);
-    dest_addr.sin_family = AF_INET;
-    dest_addr.sin_port = htons(80);
-
     bool ok = false;
     for (int attempt = 0; attempt < 2 && !ok; attempt++) {
-        int sock = socket(AF_INET, SOCK_STREAM, IPPROTO_IP);
-        if (sock < 0) break;
-
-        struct timeval tv = { .tv_sec = 0, .tv_usec = 850000 };
-        setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-        setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-
-        if (connect(sock, (struct sockaddr*)&dest_addr, sizeof(dest_addr)) == 0) {
+        int sock = lan_connect_with_timeout(ESPHOME_SALON_IP, 80, 800, 900);
+        if (sock >= 0) {
             char req[192];
             snprintf(req, sizeof(req),
                      "POST %s HTTP/1.1\r\nHost: %s\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
@@ -80,12 +133,12 @@ bool pc_control_esphome(const char* path) {
                     ESP_LOGW(TAG, "ESPHome %s bad reply (attempt %d, r=%d, errno=%d)", path, attempt + 1, r, errno);
                 }
             }
+            close(sock);
         } else {
-            ESP_LOGW(TAG, "ESPHome %s connect failed (attempt %d, errno=%d)", path, attempt + 1, errno);
+            ESP_LOGW(TAG, "ESPHome %s connect timeout/failed (attempt %d, errno=%d)", path, attempt + 1, errno);
         }
-        close(sock);
         if (!ok && attempt == 0) {
-            vTaskDelay(pdMS_TO_TICKS(100));
+            vTaskDelay(pdMS_TO_TICKS(80));
         }
     }
     return ok;
@@ -117,7 +170,7 @@ bool pc_control_wake_lan(void) {
     const char* targets[3] = { "192.168.1.255", "255.255.255.255", s_cached_pc_ip };
     const uint16_t ports[2] = { 9, 7 };
     bool sent_any = false;
-    for (int r = 0; r < 3; r++) {
+    for (int r = 0; r < 5; r++) {
         for (int t = 0; t < 3; t++) {
             for (int p = 0; p < 2; p++) {
                 if (t == 2 && p == 1) continue; // Unicast port 9 is enough
@@ -130,11 +183,17 @@ bool pc_control_wake_lan(void) {
                 }
             }
         }
-        vTaskDelay(pdMS_TO_TICKS(35));
+        vTaskDelay(pdMS_TO_TICKS(45));
     }
     close(sock);
 
-    ESP_LOGI(TAG, "Direct Watch UDP Wake-on-LAN (3x bursts, ports 9+7, bcast+unicast) sent to 50:EB:F6:B9:A5:83 (ok=%d)", (int)sent_any);
+    // Parallel redundancy: if phone is BLE-connected, also ask Android Companion to broadcast WoL on Wi-Fi!
+    if (ble_manager_is_connected()) {
+        ble_manager_send_media_command("SMART_HOME|PC_WAKE");
+    }
+
+    ESP_LOGI(TAG, "Direct Watch UDP Wake-on-LAN (5x bursts, ports 9+7, bcast+unicast, ble_dup=%d) sent to 50:EB:F6:B9:A5:83 (ok=%d)",
+             (int)ble_manager_is_connected(), (int)sent_any);
     return sent_any;
 }
 
@@ -144,7 +203,7 @@ static bool pc_discover_ip_udp(void) {
 
     int broadcast = 1;
     setsockopt(sock, SOL_SOCKET, SO_BROADCAST, &broadcast, sizeof(broadcast));
-    struct timeval tv = { .tv_sec = 0, .tv_usec = 550000 };
+    struct timeval tv = { .tv_sec = 0, .tv_usec = 400000 };
     setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
     const char* probe = "UZ_PC_DISCOVER";
@@ -179,11 +238,6 @@ static bool pc_discover_ip_udp(void) {
 }
 
 static bool pc_http_post_cmd(const char* ip, const char* cmd) {
-    struct sockaddr_in dst = {};
-    dst.sin_family = AF_INET;
-    dst.sin_port = htons(PC_HTTP_PORT);
-    dst.sin_addr.s_addr = inet_addr(ip);
-
     char* req = (char*)heap_caps_malloc(640, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     char* rx = (char*)heap_caps_malloc(256, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!req) req = (char*)malloc(640);
@@ -194,20 +248,9 @@ static bool pc_http_post_cmd(const char* ip, const char* cmd) {
         return false;
     }
 
-    int sock = socket(AF_INET, SOCK_STREAM, IPPROTO_IP);
-    if (sock < 0) {
-        ESP_LOGW(TAG, "PC socket() failed errno=%d", errno);
-        free(req);
-        free(rx);
-        return false;
-    }
-
-    struct timeval tv = { .tv_sec = 2, .tv_usec = 500000 };
-    setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-
     bool ok = false;
-    if (connect(sock, (struct sockaddr*)&dst, sizeof(dst)) == 0) {
+    int sock = lan_connect_with_timeout(ip, PC_HTTP_PORT, 850, 1800);
+    if (sock >= 0) {
         int req_len = snprintf(req, 640,
                                "POST /command HTTP/1.1\r\n"
                                "Host: %s:%d\r\n"
@@ -226,21 +269,16 @@ static bool pc_http_post_cmd(const char* ip, const char* cmd) {
         } else {
             ESP_LOGW(TAG, "PC HTTP POST [%s] send failed errno=%d", cmd, errno);
         }
+        close(sock);
     } else {
-        ESP_LOGW(TAG, "PC TCP connect %s:%d failed errno=%d", ip, PC_HTTP_PORT, errno);
+        ESP_LOGW(TAG, "PC TCP connect %s:%d timeout/failed errno=%d (fast <850ms)", ip, PC_HTTP_PORT, errno);
     }
-    close(sock);
     free(req);
     free(rx);
     return ok;
 }
 
 static bool pc_http_get_stats_from_ip(const char* ip, char* out_summary, size_t max_len) {
-    struct sockaddr_in dst = {};
-    dst.sin_family = AF_INET;
-    dst.sin_port = htons(PC_HTTP_PORT);
-    dst.sin_addr.s_addr = inet_addr(ip);
-
     char* req = (char*)heap_caps_malloc(160, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     char* rx = (char*)heap_caps_malloc(768, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!req) req = (char*)malloc(160);
@@ -251,19 +289,9 @@ static bool pc_http_get_stats_from_ip(const char* ip, char* out_summary, size_t 
         return false;
     }
 
-    int sock = socket(AF_INET, SOCK_STREAM, IPPROTO_IP);
-    if (sock < 0) {
-        free(req);
-        free(rx);
-        return false;
-    }
-
-    struct timeval tv = { .tv_sec = 2, .tv_usec = 0 };
-    setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-
     bool ok = false;
-    if (connect(sock, (struct sockaddr*)&dst, sizeof(dst)) == 0) {
+    int sock = lan_connect_with_timeout(ip, PC_HTTP_PORT, 850, 1800);
+    if (sock >= 0) {
         int req_len = snprintf(req, 160,
                                "GET /stats HTTP/1.1\r\nHost: %s:%d\r\nConnection: close\r\n\r\n",
                                ip, PC_HTTP_PORT);
@@ -290,8 +318,8 @@ static bool pc_http_get_stats_from_ip(const char* ip, char* out_summary, size_t 
                 }
             }
         }
+        close(sock);
     }
-    close(sock);
     free(req);
     free(rx);
     return ok;
@@ -306,13 +334,12 @@ bool pc_control_get_stats(char* out_summary, size_t max_len) {
         ESP_LOGI(TAG, "PC Stats @ %s: %s", s_cached_pc_ip, out_summary);
         return true;
     }
-    vTaskDelay(pdMS_TO_TICKS(120));
-    pc_discover_ip_udp();
-    if (pc_http_get_stats_from_ip(s_cached_pc_ip, out_summary, max_len)) {
-        ESP_LOGI(TAG, "PC Stats @ %s (retry): %s", s_cached_pc_ip, out_summary);
+    // Only retry TCP if UDP broadcast discovery proves the PC is actually awake!
+    if (pc_discover_ip_udp() && pc_http_get_stats_from_ip(s_cached_pc_ip, out_summary, max_len)) {
+        ESP_LOGI(TAG, "PC Stats @ %s (discovered): %s", s_cached_pc_ip, out_summary);
         return true;
     }
-    ESP_LOGW(TAG, "PC Stats unreachable on %s:%d", s_cached_pc_ip, PC_HTTP_PORT);
+    ESP_LOGW(TAG, "PC Stats unreachable on %s:%d (PC offline/agent stopped)", s_cached_pc_ip, PC_HTTP_PORT);
     return false;
 }
 
@@ -334,15 +361,13 @@ bool pc_control_send(const char* cmd) {
         return true;
     }
 
-    // Retry once after short backoff + UDP auto-discovery (handles DHCP IP change & transient Wi-Fi coex drops)
-    vTaskDelay(pdMS_TO_TICKS(120));
-    pc_discover_ip_udp();
-    if (pc_http_post_cmd(s_cached_pc_ip, cmd)) {
-        ESP_LOGI(TAG, "Direct Watch -> PC [%s] @ %s (retry) OK!", cmd, s_cached_pc_ip);
+    // Fast-fail when PC is off: probe UDP discovery (400ms), ONLY retry TCP if PC actually replied!
+    if (pc_discover_ip_udp() && pc_http_post_cmd(s_cached_pc_ip, cmd)) {
+        ESP_LOGI(TAG, "Direct Watch -> PC [%s] @ %s (discovered) OK!", cmd, s_cached_pc_ip);
         return true;
     }
 
-    ESP_LOGW(TAG, "Direct Watch -> PC [%s] UNREACHABLE on %s:%d", cmd, s_cached_pc_ip, PC_HTTP_PORT);
+    ESP_LOGW(TAG, "Direct Watch -> PC [%s] UNREACHABLE on %s:%d (PC offline/agent stopped)", cmd, s_cached_pc_ip, PC_HTTP_PORT);
     return false;
 }
 

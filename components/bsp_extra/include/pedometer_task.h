@@ -36,6 +36,21 @@ void pedometer_save_now(void);
  */
 void pedometer_format_recent_history(char* out, size_t max_len);
 
+typedef struct {
+    uint32_t ymd;      // YYYYMMDD
+    uint32_t steps;    // Daily step count
+    uint8_t  day;      // 1..31
+    uint8_t  month;    // 1..12
+    uint8_t  wday;     // 0=Sun..6=Sat
+    bool     is_today;
+} pedometer_day_record_t;
+
+/**
+ * @brief Retrieve ordered 7-day step history (index 0 = 6 days ago, index 6 = today live steps)
+ * @return Number of populated records (always 7)
+ */
+int pedometer_get_7day_history(pedometer_day_record_t out_days[7]);
+
 #include "qmi8658.h"
 
 /**

@@ -225,6 +225,89 @@ void pedometer_format_recent_history(char* out, size_t max_len)
     }
 }
 
+int pedometer_get_7day_history(pedometer_day_record_t out_days[7])
+{
+    if (!out_days) return 0;
+    memset(out_days, 0, sizeof(pedometer_day_record_t) * 7);
+
+    // Load archived history map from SD card (+ NVS yesterday fallback)
+    uint32_t sd_days[10] = {0};
+    uint32_t sd_vals[10] = {0};
+    int sd_cnt = 0;
+
+    FILE *f = fopen(PEDO_SD_LOG_PATH, "r");
+    if (f) {
+        char line[48];
+        while (fgets(line, sizeof(line), f) && sd_cnt < 9) {
+            unsigned long d = 0, s = 0;
+            if (sscanf(line, "%lu:%lu", &d, &s) == 2 && d >= 20240101) {
+                sd_days[sd_cnt] = (uint32_t)d;
+                sd_vals[sd_cnt] = (uint32_t)s;
+                sd_cnt++;
+            }
+        }
+        fclose(f);
+    }
+    if (s_prev_day_ymd >= 20240101 && sd_cnt < 10) {
+        bool found = false;
+        for (int i = 0; i < sd_cnt; i++) {
+            if (sd_days[i] == s_prev_day_ymd) {
+                if (s_prev_day_steps > sd_vals[i]) sd_vals[i] = s_prev_day_steps;
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            sd_days[sd_cnt] = s_prev_day_ymd;
+            sd_vals[sd_cnt] = s_prev_day_steps;
+            sd_cnt++;
+        }
+    }
+
+    struct tm base_tm = {0};
+    bool rtc_ok = (rtc_get_time(&base_tm) == ESP_OK && base_tm.tm_year >= 124);
+    time_t base_t = 0;
+    if (rtc_ok) {
+        base_tm.tm_hour = 12;
+        base_tm.tm_min = 0;
+        base_tm.tm_sec = 0;
+        base_tm.tm_isdst = -1;
+        base_t = mktime(&base_tm);
+    }
+
+    for (int i = 0; i < 7; i++) {
+        int days_ago = 6 - i;
+        out_days[i].is_today = (i == 6);
+        if (rtc_ok && base_t > 0) {
+            time_t dt = base_t - (time_t)days_ago * 86400;
+            struct tm dtm = {0};
+            localtime_r(&dt, &dtm);
+            uint32_t ymd = (uint32_t)((dtm.tm_year + 1900) * 10000 + (dtm.tm_mon + 1) * 100 + dtm.tm_mday);
+            out_days[i].ymd = ymd;
+            out_days[i].day = (uint8_t)dtm.tm_mday;
+            out_days[i].month = (uint8_t)(dtm.tm_mon + 1);
+            out_days[i].wday = (uint8_t)((dtm.tm_wday >= 0 && dtm.tm_wday < 7) ? dtm.tm_wday : 0);
+
+            if (i == 6) {
+                out_days[i].steps = step_count;
+            } else {
+                uint32_t found_steps = 0;
+                for (int k = 0; k < sd_cnt; k++) {
+                    if (sd_days[k] == ymd) {
+                        found_steps = sd_vals[k];
+                        break;
+                    }
+                }
+                out_days[i].steps = found_steps;
+            }
+        } else {
+            out_days[i].wday = (uint8_t)(i % 7);
+            out_days[i].steps = (i == 6) ? step_count : 0;
+        }
+    }
+    return 7;
+}
+
 void pedometer_set_low_power(bool enable)
 {
     s_is_low_power = enable;

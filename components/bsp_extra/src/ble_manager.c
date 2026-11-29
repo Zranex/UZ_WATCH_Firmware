@@ -14,6 +14,7 @@
 #include "services/gap/ble_svc_gap.h"
 #include "services/gatt/ble_svc_gatt.h"
 #include "rtc_lib.h"
+#include "esp_timer.h"
 #include <string.h>
 #include <stdlib.h>
 #include "os/os_mbuf.h"
@@ -35,7 +36,11 @@ static uint16_t media_cmd_handle;
 static volatile uint16_t ble_conn_handle = BLE_HS_CONN_HANDLE_NONE;
 static volatile bool s_ble_active = false;
 static volatile bool s_ble_softap_paused = false;
+static volatile bool s_ble_wifi_boost = false;
 static bool s_nimble_started = false;
+static volatile int s_phone_bat_pct = -1;
+static volatile bool s_phone_bat_charging = false;
+static volatile int64_t s_phone_bat_ts_us = 0;
 
 static void ble_app_advertise(void);
 static void start_nimble_stack(void);
@@ -94,6 +99,15 @@ static void handle_notif_payload(char *buf)
         app_tars_set_api_key_from_ble(buf + 9);
     } else if (strncmp(buf, "TARS_REPLY|", 11) == 0) {
         app_tars_handle_reply_from_ble(buf + 11);
+    } else if (strncmp(buf, "PHONE_BAT|", 10) == 0) {
+        int pct = -1;
+        int chg = 0;
+        if (sscanf(buf + 10, "%d|%d", &pct, &chg) >= 1 && pct >= 0 && pct <= 100) {
+            s_phone_bat_pct = pct;
+            s_phone_bat_charging = (chg != 0);
+            s_phone_bat_ts_us = esp_timer_get_time();
+            ESP_LOGI(TAG, "Phone battery updated via BLE: %d%% (charging=%d)", pct, chg);
+        }
     } else if (strncmp(buf, "QREPLIES|", 9) == 0) {
         app_notifications_update_quick_replies(buf + 9);
     } else if (strncmp(buf, "NAV|", 4) == 0) {
@@ -442,11 +456,11 @@ static int ble_gap_event(struct ble_gap_event *event, void *arg)
 
 static void ble_app_advertise(void)
 {
-    if (!s_ble_active || s_ble_softap_paused || !s_nimble_started) return;
+    if (!s_ble_active || s_ble_softap_paused || s_ble_wifi_boost || !s_nimble_started) return;
     bool locked = (s_ble_api_mutex && xSemaphoreTakeRecursive(s_ble_api_mutex, pdMS_TO_TICKS(200)) == pdTRUE);
     if (s_ble_api_mutex && !locked) return;
 
-    if (!s_ble_active || s_ble_softap_paused || !s_nimble_started ||
+    if (!s_ble_active || s_ble_softap_paused || s_ble_wifi_boost || !s_nimble_started ||
         ble_conn_handle != BLE_HS_CONN_HANDLE_NONE || ble_gap_adv_active()) {
         if (locked) xSemaphoreGiveRecursive(s_ble_api_mutex);
         return;
@@ -501,7 +515,7 @@ static void ble_app_advertise(void)
 
 void ble_manager_ensure_advertising(void)
 {
-    if (!s_ble_active || s_ble_softap_paused || !s_nimble_started) return;
+    if (!s_ble_active || s_ble_softap_paused || s_ble_wifi_boost || !s_nimble_started) return;
     if (ble_conn_handle != BLE_HS_CONN_HANDLE_NONE) return;
     if (!ble_gap_adv_active()) {
         ESP_LOGW(TAG, "BLE self-heal: advertising was inactive, restarting UZ WATCH...");
@@ -578,7 +592,26 @@ void ble_manager_set_softap_pause(bool pause)
         }
     } else {
         ESP_LOGI(TAG, "Resuming BLE radio after AirDrop SoftAP...");
-        if (s_ble_active && ble_conn_handle == BLE_HS_CONN_HANDLE_NONE) {
+        if (s_ble_active && !s_ble_wifi_boost && ble_conn_handle == BLE_HS_CONN_HANDLE_NONE) {
+            ble_app_advertise();
+        }
+    }
+}
+
+void ble_manager_set_wifi_boost(bool enable)
+{
+    if (s_ble_wifi_boost == enable) return;
+    s_ble_wifi_boost = enable;
+    if (!s_nimble_started || !s_ble_active || s_ble_softap_paused) return;
+
+    if (enable) {
+        // Only pause advertising if NO phone is connected — NEVER drops an active phone BLE link!
+        if (ble_conn_handle == BLE_HS_CONN_HANDLE_NONE && ble_gap_adv_active()) {
+            ble_gap_adv_stop();
+            ESP_LOGI(TAG, "Wi-Fi RF Boost: paused idle BLE advertising (0%% RF collision)");
+        }
+    } else {
+        if (ble_conn_handle == BLE_HS_CONN_HANDLE_NONE && !ble_gap_adv_active()) {
             ble_app_advertise();
         }
     }
@@ -646,4 +679,24 @@ void ble_manager_send_media_command(const char* command)
     } else {
         ESP_LOGW(TAG, "Cannot send BLE command (not connected or SoftAP active).");
     }
+}
+
+bool ble_manager_get_phone_battery(int* out_percent, bool* out_charging, int* out_age_sec)
+{
+    int pct = s_phone_bat_pct;
+    if (pct < 0 || pct > 100 || s_phone_bat_ts_us == 0) {
+        return false;
+    }
+    if (out_percent) *out_percent = pct;
+    if (out_charging) *out_charging = s_phone_bat_charging;
+    if (out_age_sec) {
+        int64_t age = (esp_timer_get_time() - s_phone_bat_ts_us) / 1000000LL;
+        *out_age_sec = (age < 0) ? 0 : (int)age;
+    }
+    return true;
+}
+
+void ble_manager_request_phone_battery(void)
+{
+    ble_manager_send_media_command("PHONE_BAT_REQ");
 }

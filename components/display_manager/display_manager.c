@@ -210,7 +210,7 @@ static void display_manager_task(void *arg) {
             if (inactive >= timeout_ms) {
                 display_turn_off_internal();
             }
-            vTaskDelay(pdMS_TO_TICKS(100));
+            vTaskDelay(pdMS_TO_TICKS(500)); // 2Hz check cuts active LVGL mutex contention by 80%!
         } else {
             // Screen is OFF: LVGL paused. Require 3 distinct taps within 1500ms to wake display.
             TickType_t now_tick = xTaskGetTickCount();

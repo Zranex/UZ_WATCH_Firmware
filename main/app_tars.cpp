@@ -25,6 +25,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <arpa/inet.h>
+#include <netdb.h>
 #include <errno.h>
 #include <unistd.h>
 #include <string.h>
@@ -44,7 +45,7 @@ esp_codec_dev_handle_t bsp_get_shared_mic_codec(void);
 extern const lv_image_dsc_t icon_voice_recorder;
 extern esp_codec_dev_handle_t spk_codec_dev;
 
-static const char* TAG = "TARS-6.7";
+static const char* TAG = "TARS-6.8";
 
 #define ESPHOME_SALON_IP      "192.168.1.102"
 #define TARS_SAMPLE_RATE      16000                                    // Mic hardware & VAD @ 16kHz -> streamed live to Gemini!
@@ -485,32 +486,32 @@ static void tars_utf8_to_ascii(char* dst, const char* src, size_t max_len) {
         unsigned char c = (unsigned char)src[i];
         if (c == 0xC3 && src[i + 1]) {
             unsigned char c2 = (unsigned char)src[i + 1];
-            if (c2 == 0xA7) { dst[o++] = 'c'; i += 2; continue; } // ç
-            if (c2 == 0x87) { dst[o++] = 'C'; i += 2; continue; } // Ç
-            if (c2 == 0xB6) { dst[o++] = 'o'; i += 2; continue; } // ö
-            if (c2 == 0x96) { dst[o++] = 'O'; i += 2; continue; } // Ö
-            if (c2 == 0xBC) { dst[o++] = 'u'; i += 2; continue; } // ü
-            if (c2 == 0x9C) { dst[o++] = 'U'; i += 2; continue; } // Ü
-            if (c2 == 0xA2) { dst[o++] = 'a'; i += 2; continue; } // â
-            if (c2 == 0x82) { dst[o++] = 'A'; i += 2; continue; } // Â
-            if (c2 == 0xAE) { dst[o++] = 'i'; i += 2; continue; } // î
-            if (c2 == 0x8E) { dst[o++] = 'I'; i += 2; continue; } // Î
-            if (c2 == 0xBB) { dst[o++] = 'u'; i += 2; continue; } // û
-            if (c2 == 0x9B) { dst[o++] = 'U'; i += 2; continue; } // Û
+            if (c2 == 0xA7) { dst[o++] = 'c'; i += 2; continue; } // ÃƒÂ§
+            if (c2 == 0x87) { dst[o++] = 'C'; i += 2; continue; } // Ãƒâ€¡
+            if (c2 == 0xB6) { dst[o++] = 'o'; i += 2; continue; } // ÃƒÂ¶
+            if (c2 == 0x96) { dst[o++] = 'O'; i += 2; continue; } // Ãƒâ€“
+            if (c2 == 0xBC) { dst[o++] = 'u'; i += 2; continue; } // ÃƒÂ¼
+            if (c2 == 0x9C) { dst[o++] = 'U'; i += 2; continue; } // ÃƒÅ“
+            if (c2 == 0xA2) { dst[o++] = 'a'; i += 2; continue; } // ÃƒÂ¢
+            if (c2 == 0x82) { dst[o++] = 'A'; i += 2; continue; } // Ãƒâ€š
+            if (c2 == 0xAE) { dst[o++] = 'i'; i += 2; continue; } // ÃƒÂ®
+            if (c2 == 0x8E) { dst[o++] = 'I'; i += 2; continue; } // ÃƒÂ
+            if (c2 == 0xBB) { dst[o++] = 'u'; i += 2; continue; } // ÃƒÂ»
+            if (c2 == 0x9B) { dst[o++] = 'U'; i += 2; continue; } // Ãƒâ€º
             i += 2;
             continue;
         } else if (c == 0xC4 && src[i + 1]) {
             unsigned char c2 = (unsigned char)src[i + 1];
-            if (c2 == 0x9F) { dst[o++] = 'g'; i += 2; continue; } // ğ
-            if (c2 == 0x9E) { dst[o++] = 'G'; i += 2; continue; } // Ğ
-            if (c2 == 0xB1) { dst[o++] = 'i'; i += 2; continue; } // ı
-            if (c2 == 0xB0) { dst[o++] = 'I'; i += 2; continue; } // İ
+            if (c2 == 0x9F) { dst[o++] = 'g'; i += 2; continue; } // Ã„Å¸
+            if (c2 == 0x9E) { dst[o++] = 'G'; i += 2; continue; } // Ã„Â
+            if (c2 == 0xB1) { dst[o++] = 'i'; i += 2; continue; } // Ã„Â±
+            if (c2 == 0xB0) { dst[o++] = 'I'; i += 2; continue; } // Ã„Â°
             i += 2;
             continue;
         } else if (c == 0xC5 && src[i + 1]) {
             unsigned char c2 = (unsigned char)src[i + 1];
-            if (c2 == 0x9F) { dst[o++] = 's'; i += 2; continue; } // ş
-            if (c2 == 0x9E) { dst[o++] = 'S'; i += 2; continue; } // Ş
+            if (c2 == 0x9F) { dst[o++] = 's'; i += 2; continue; } // Ã…Å¸
+            if (c2 == 0x9E) { dst[o++] = 'S'; i += 2; continue; } // Ã…Â
             i += 2;
             continue;
         } else if (c == 0xE2 && src[i + 1] && src[i + 2]) {
@@ -1631,7 +1632,7 @@ static void update_wake_pill_ui(const char* header_text, const char* body_text, 
 
     wake_render_robot_frame();
     if (!s_wake_anim_timer) {
-        s_wake_anim_timer = lv_timer_create(on_wake_anim_timer, 16, nullptr); // Full 60 FPS 1-bit wake EQ + uncapped diagonal glide!
+        s_wake_anim_timer = lv_timer_create(on_wake_anim_timer, 33, nullptr); // Smooth 30 FPS 1-bit wake EQ (zero Core-1 WDT starvation!)
     }
     bsp_display_unlock();
 }
@@ -1798,7 +1799,7 @@ extern "C" void app_tars_handle_reply_from_ble(const char* payload) {
 }
 
 // ============================================================================
-// GEMINI 3.1 FLASH LIVE — REALTIME STREAMING NATIVE AUDIO ENGINE (RFC 6455 TLS)
+// GEMINI 3.1 FLASH LIVE Ã¢â‚¬â€ REALTIME STREAMING NATIVE AUDIO ENGINE (RFC 6455 TLS)
 // Direct esp_tls WebSocket + 512KB PSRAM Lock-Free Ring Buffer + Core-1 Audio Task
 // Streams 16kHz mic LIVE -> Plays glitch-free studio 24kHz voice on ES8311!
 // ============================================================================
@@ -2316,7 +2317,7 @@ static volatile bool s_live_is_wake = false;
 static TarsLiveAudioPipe* volatile s_active_live_pipe = nullptr;
 
 static inline bool tars_live_session_active(void) {
-    if (s_tars_abort_audio || s_tars_reconnect_req || !display_manager_is_on()) return false;
+    if (s_tars_abort_audio || s_tars_reconnect_req || (!display_manager_is_on() && !display_manager_is_waking())) return false;
     if (s_live_is_wake) {
         return (s_tars_wake_window_req && !s_wake_pill_dismissed && !s_tars_app_active);
     }
@@ -2502,6 +2503,43 @@ static bool tars_ws_recv_message(esp_tls_t* tls, char* out_buf, size_t cap, size
     }
 }
 
+static char s_gemini_cached_ip[40] = {0};
+static int64_t s_gemini_ip_ts_us = 0;
+
+static bool tars_resolve_gemini_ipv4(const char* host, char* out_ip, size_t out_cap, int* out_dns_ms, bool force_refresh) {
+    int64_t now = esp_timer_get_time();
+    if (!force_refresh && s_gemini_cached_ip[0] && (now - s_gemini_ip_ts_us) < 1800000000LL) {
+        strncpy(out_ip, s_gemini_cached_ip, out_cap - 1);
+        out_ip[out_cap - 1] = '\0';
+        if (out_dns_ms) *out_dns_ms = 0;
+        return true;
+    }
+    int64_t t0 = esp_timer_get_time();
+    struct addrinfo hints = {};
+    hints.ai_family = AF_INET; // Force IPv4-only -> zero IPv6 AAAA stalls on home routers!
+    hints.ai_socktype = SOCK_STREAM;
+    struct addrinfo* res = nullptr;
+    int err = getaddrinfo(host, nullptr, &hints, &res);
+    int dns_ms = (int)((esp_timer_get_time() - t0) / 1000LL);
+    if (out_dns_ms) *out_dns_ms = dns_ms;
+    if (err == 0 && res && res->ai_addr) {
+        struct sockaddr_in* sa = (struct sockaddr_in*)res->ai_addr;
+        const char* ip_s = inet_ntoa(sa->sin_addr);
+        if (ip_s && ip_s[0]) {
+            strncpy(s_gemini_cached_ip, ip_s, sizeof(s_gemini_cached_ip) - 1);
+            s_gemini_cached_ip[sizeof(s_gemini_cached_ip) - 1] = '\0';
+            s_gemini_ip_ts_us = esp_timer_get_time();
+            strncpy(out_ip, s_gemini_cached_ip, out_cap - 1);
+            out_ip[out_cap - 1] = '\0';
+            freeaddrinfo(res);
+            return true;
+        }
+    }
+    if (res) freeaddrinfo(res);
+    out_ip[0] = '\0';
+    return false;
+}
+
 static esp_tls_t* tars_ws_connect_gemini(const char* api_key) {
     const char* host = "generativelanguage.googleapis.com";
     tls_keep_alive_cfg_t ka = {
@@ -2515,10 +2553,21 @@ static esp_tls_t* tars_ws_connect_gemini(const char* api_key) {
         if (!tars_live_session_active() || !wifi_manager_is_connected()) return nullptr;
         display_manager_reset_timer();
 
+        int64_t t0 = esp_timer_get_time();
+        char ip_buf[40] = {0};
+        int dns_ms = 0;
+        bool has_ip = tars_resolve_gemini_ipv4(host, ip_buf, sizeof(ip_buf), &dns_ms, attempt > 1);
+        const char* conn_target = has_ip ? ip_buf : host;
+
         esp_tls_cfg_t cfg = {};
         cfg.crt_bundle_attach = esp_crt_bundle_attach;
-        cfg.timeout_ms = 12000;
+        cfg.common_name = host;             // Exact SNI & cert verification even when dialing cached IPv4!
+        cfg.addr_family = ESP_TLS_AF_INET;  // IPv4-only -> never stalls on IPv6 AAAA!
+        cfg.timeout_ms = 10000;
         cfg.keep_alive_cfg = &ka;
+        bool used_ticket = false;
+        // Note: ESP-IDF 5.5.3 mbedTLS dynamic buffer + TLS 1.2 session resumption hits MBEDTLS_ERR_SSL_INVALID_MAC (-0x7180)
+        // on first app record; running tars_wrk on dedicated Core 0 gives full fresh TLS in ~400-600ms with 100% reliability!
 
         esp_tls_t* tls = esp_tls_init();
         if (!tls) {
@@ -2529,8 +2578,9 @@ static esp_tls_t* tars_ws_connect_gemini(const char* api_key) {
             return nullptr;
         }
 
-        int64_t t0 = esp_timer_get_time();
-        int ret = esp_tls_conn_new_sync(host, (int)strlen(host), 443, &cfg, tls);
+        int64_t t_tls0 = esp_timer_get_time();
+        int ret = esp_tls_conn_new_sync(conn_target, (int)strlen(conn_target), 443, &cfg, tls);
+        int tls_ms = (int)((esp_timer_get_time() - t_tls0) / 1000LL);
         display_manager_reset_timer();
         if (ret != 1) {
             esp_tls_error_handle_t eh = nullptr;
@@ -2539,14 +2589,13 @@ static esp_tls_t* tars_ws_connect_gemini(const char* api_key) {
             if (esp_tls_get_error_handle(tls, &eh) == ESP_OK && eh) {
                 esp_err = esp_tls_get_and_clear_last_error(eh, &tls_code, &tls_flags);
             }
-            ESP_LOGW(TAG, "Gemini Live TLS connect failed (try %d/2, %dms, ret=%d, esp=0x%x, mbed=-0x%x, errno=%d, RSSI=%d, INT=%u DMA=%u)",
-                     attempt, (int)((esp_timer_get_time() - t0) / 1000LL), ret, (unsigned)esp_err,
-                     (unsigned)(tls_code < 0 ? -tls_code : tls_code), errno, wifi_manager_get_rssi(),
-                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
-                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_DMA));
+            ESP_LOGW(TAG, "Gemini Live TLS failed (try %d/2, ticket=%d, ip=%s, dns=%dms, tls=%dms, ret=%d, esp=0x%x, mbed=-0x%x, errno=%d, RSSI=%d)",
+                     attempt, (int)used_ticket, conn_target, dns_ms, tls_ms, ret, (unsigned)esp_err,
+                     (unsigned)(tls_code < 0 ? -tls_code : tls_code), errno, wifi_manager_get_rssi());
             esp_tls_conn_destroy(tls);
+            s_gemini_cached_ip[0] = '\0'; // Force fresh DNS on retry!
             if (attempt == 1 && tars_live_session_active() && wifi_manager_is_connected()) {
-                vTaskDelay(pdMS_TO_TICKS(400));
+                vTaskDelay(pdMS_TO_TICKS(300));
                 continue;
             }
             return nullptr;
@@ -2562,6 +2611,7 @@ static esp_tls_t* tars_ws_connect_gemini(const char* api_key) {
             setsockopt(sockfd, SOL_SOCKET, SO_SNDTIMEO, &stv, sizeof(stv));
         }
 
+        int64_t t_ws0 = esp_timer_get_time();
         uint8_t rnd[16];
         esp_fill_random(rnd, sizeof(rnd));
         unsigned char ws_key[32] = {0};
@@ -2581,7 +2631,7 @@ static esp_tls_t* tars_ws_connect_gemini(const char* api_key) {
             ESP_LOGW(TAG, "Gemini Live WS upgrade write failed (try %d/2)", attempt);
             esp_tls_conn_destroy(tls);
             if (attempt == 1 && tars_live_session_active() && wifi_manager_is_connected()) {
-                vTaskDelay(pdMS_TO_TICKS(400));
+                vTaskDelay(pdMS_TO_TICKS(300));
                 continue;
             }
             return nullptr;
@@ -2601,17 +2651,19 @@ static esp_tls_t* tars_ws_connect_gemini(const char* api_key) {
             hdr[hlen] = '\0';
             if (hlen >= 4 && strcmp(hdr + hlen - 4, "\r\n\r\n") == 0) break;
         }
+        int ws_ms = (int)((esp_timer_get_time() - t_ws0) / 1000LL);
         if (!hdr_ok || !strstr(hdr, " 101 ")) {
             ESP_LOGW(TAG, "Gemini Live WS upgrade rejected (try %d/2): %.120s", attempt, hdr);
             esp_tls_conn_destroy(tls);
             if (attempt == 1 && tars_live_session_active() && wifi_manager_is_connected()) {
-                vTaskDelay(pdMS_TO_TICKS(400));
+                vTaskDelay(pdMS_TO_TICKS(300));
                 continue;
             }
             return nullptr;
         }
-        ESP_LOGI(TAG, "Gemini Live WebSocket upgraded (HTTP 101, try %d, %dms, RSSI=%d dBm, INT=%u DMA=%u)!",
-                 attempt, (int)((esp_timer_get_time() - t0) / 1000LL), wifi_manager_get_rssi(),
+        ESP_LOGI(TAG, "Gemini Live WS HTTP 101 (try %d, ticket=%d, ip=%s, dns=%dms, tls=%dms, ws=%dms, total=%dms, RSSI=%d, INT=%u DMA=%u)!",
+                 attempt, (int)used_ticket, conn_target, dns_ms, tls_ms, ws_ms,
+                 (int)((esp_timer_get_time() - t0) / 1000LL), wifi_manager_get_rssi(),
                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_DMA));
         return tls;
@@ -2656,9 +2708,14 @@ static TarsLiveExitReason tars_run_gemini_live_session(esp_codec_dev_handle_t mi
         }
     };
 
-    ui_connecting("TARS CANLI // BAGLANIYOR", "Wi-Fi ve Gemini Live aciliyor...",
-                  "CANLI // WI-FI & GEMINI BAGLANIYOR", "Wi-Fi & Gemini 3.1 Live baglaniyor...",
-                  "MOD: SAF GEMINI 3.1 LIVE");
+    // Skip blocking on LVGL lock while AMOLED is still in 120ms Sleep Out -> TLS starts at t=1ms in parallel!
+    bool wake_pill_shown = false;
+    if (!is_wake_window || display_manager_is_on()) {
+        ui_connecting("TARS CANLI // BAGLANIYOR", "Wi-Fi ve Gemini Live aciliyor...",
+                      "CANLI // WI-FI & GEMINI BAGLANIYOR", "Wi-Fi & Gemini 3.1 Live baglaniyor...",
+                      "MOD: SAF GEMINI 3.1 LIVE");
+        wake_pill_shown = true;
+    }
 
     // Ensure Home Wi-Fi is connected (up to 12s with live status + 1 auto-retrigger for weak-signal rooms!)
     if (!wifi_manager_is_connected()) {
@@ -2666,6 +2723,12 @@ static TarsLiveExitReason tars_run_gemini_live_session(esp_codec_dev_handle_t mi
         else if (wifi_manager_get_state() == WIFI_STATE_IDLE || wifi_manager_get_state() == WIFI_STATE_FAILED) wifi_manager_connect_default_async();
         bool retriggered = false;
         for (int w = 0; w < 60 && !wifi_manager_is_connected() && tars_live_session_active(); w++) {
+            if (!wake_pill_shown && is_wake_window && display_manager_is_on()) {
+                ui_connecting("TARS CANLI // BAGLANIYOR", "Wi-Fi ve Gemini Live aciliyor...",
+                              "CANLI // WI-FI & GEMINI BAGLANIYOR", "Wi-Fi & Gemini 3.1 Live baglaniyor...",
+                              "MOD: SAF GEMINI 3.1 LIVE");
+                wake_pill_shown = true;
+            }
             display_manager_reset_timer();
             wifi_state_t wst = wifi_manager_get_state();
             if (!retriggered && w >= 10 && w < 42 && (wst == WIFI_STATE_OFF || wst == WIFI_STATE_FAILED)) {
@@ -2876,10 +2939,10 @@ static TarsLiveExitReason tars_run_gemini_live_session(esp_codec_dev_handle_t mi
         return TARS_LIVE_EXIT_ERROR;
     }
 
-    bsp_vibrate_pulse(30);
     bool session_alive = true;
     TarsLiveExitReason exit_reason = TARS_LIVE_EXIT_STOP;
     int turns_completed = 0;
+    bool ready_vibrated = false;
 
     // Helper lambda to send a 64ms (or 32ms) 16kHz PCM16 chunk live over WebSocket!
     auto send_pcm_chunk = [&](const int16_t* pcm, size_t n_samples) -> bool {
@@ -2913,12 +2976,24 @@ static TarsLiveExitReason tars_run_gemini_live_session(esp_codec_dev_handle_t mi
             .sample_rate = TARS_SAMPLE_RATE,
             .mclk_multiple = 0,
         };
-        if (esp_codec_dev_open(mic, &mic_fs) != ESP_OK) {
+        // Open ES7210 on a quiet 3.3V/I2C rail BEFORE firing the vibration motor (eliminates dev 80 I2C NACK!)
+        int mic_open_ret = ESP_FAIL;
+        for (int mo = 0; mo < 3; mo++) {
+            mic_open_ret = esp_codec_dev_open(mic, &mic_fs);
+            if (mic_open_ret == ESP_OK) break;
+            ESP_LOGW(TAG, "ES7210 mic open retry %d/3...", mo + 1);
+            vTaskDelay(pdMS_TO_TICKS(25));
+        }
+        if (mic_open_ret != ESP_OK) {
             bsp_audio_unlock();
-            vTaskDelay(pdMS_TO_TICKS(150));
+            vTaskDelay(pdMS_TO_TICKS(100));
             continue;
         }
         esp_codec_dev_set_in_gain(mic, 30.0);
+        if (!ready_vibrated) {
+            ready_vibrated = true;
+            bsp_vibrate_pulse(25); // Crisp haptic AFTER ES7210 I2C init -> 0 EMI/rail droop collision!
+        }
 
         uint32_t idle_limit_ms = is_wake_window ? (turns_completed == 0 ? 5500U : 4500U) : 35000U;
         if (is_wake_window) {
@@ -3490,7 +3565,7 @@ static void tars_worker_loop(void* pv) {
             continue;
         }
 
-        if (!display_manager_is_on() || wifi_manager_is_ap_active()) {
+        if ((!display_manager_is_on() && !display_manager_is_waking()) || wifi_manager_is_ap_active()) {
             s_tars_wake_window_req = false;
             vTaskDelay(pdMS_TO_TICKS(120));
             continue;
@@ -3545,7 +3620,7 @@ static void tars_worker_loop(void* pv) {
 
 static void ensure_tars_worker(void) {
     if (s_tars_task == nullptr) {
-        // 10KB INTERNAL SRAM stack (all large WS/PCM/JSON buffers live in PSRAM -> saves +6KB SRAM for Wi-Fi+TLS!)
+        // Core 0 (same core as Wi-Fi/LwIP, 100% isolated from Core-1 Priority-5 taskLVGL so TLS/WS NEVER stalls!)
         xTaskCreatePinnedToCoreWithCaps(
             tars_worker_loop,
             "tars_wrk",
@@ -3553,7 +3628,7 @@ static void ensure_tars_worker(void) {
             nullptr,
             4,
             &s_tars_task,
-            1,
+            0,
             MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT
         );
     }

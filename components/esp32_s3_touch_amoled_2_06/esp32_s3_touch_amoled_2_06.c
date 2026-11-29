@@ -90,6 +90,10 @@ esp_err_t bsp_i2c_init(void)
         .sda_io_num = BSP_I2C_SDA,
         .scl_io_num = BSP_I2C_SCL,
         .i2c_port = BSP_I2C_NUM,
+        .glitch_ignore_cnt = 7,
+        .flags = {
+            .enable_internal_pullup = true,
+        },
     };
     BSP_ERROR_CHECK_RETURN_ERR(i2c_new_master_bus(&i2c_bus_conf, &i2c_handle));
 
@@ -711,7 +715,7 @@ static lv_display_t *bsp_display_lcd_init()
     lv_display_add_event_cb(disp, bsp_fps_refr_ready_cb, LV_EVENT_REFR_READY, NULL);
     lv_timer_t *refr_timer = lv_display_get_refr_timer(disp);
     if (refr_timer) {
-        lv_timer_set_period(refr_timer, 8); // Uncapped 125Hz engine ceiling -> zero dropped frames vs 60Hz AMOLED!
+        lv_timer_set_period(refr_timer, 16); // True 60Hz AMOLED sync -> zero Core-1 IDLE1 WDT starvation!
     }
 #else
     lv_disp_t *disp_v8 = (lv_disp_t *)disp;

@@ -33,6 +33,7 @@ static uint8_t current_brightness = 50; // 50% default: saves ~50% AMOLED power 
 static const char *TAG = "DisplayMgr";
 
 static volatile bool display_on = true;
+static volatile bool s_display_waking = false;
 static volatile bool s_sleep_requested = false;
 static uint32_t timeout_ms = 5000;
 static void (*wake_cb)(void) = NULL;
@@ -42,6 +43,21 @@ static SemaphoreHandle_t s_disp_mutex = NULL;
 
 #if CONFIG_PM_ENABLE
 static esp_pm_lock_handle_t s_cpu_max_lock = NULL;
+static volatile bool s_cpu_lock_held = false;
+static void display_pm_acquire_240(void) {
+    if (s_cpu_max_lock && !s_cpu_lock_held) {
+        if (esp_pm_lock_acquire(s_cpu_max_lock) == ESP_OK) {
+            s_cpu_lock_held = true;
+        }
+    }
+}
+static void display_pm_release_240(void) {
+    if (s_cpu_max_lock && s_cpu_lock_held) {
+        if (esp_pm_lock_release(s_cpu_max_lock) == ESP_OK) {
+            s_cpu_lock_held = false;
+        }
+    }
+}
 #endif
 
 static void display_turn_off_internal(void) {
@@ -77,9 +93,7 @@ static void display_turn_off_internal(void) {
 
     // 3. Drop CPU frequency to 80MHz while screen is off to save power (keeps APB at 80MHz for I2C stability)
 #if CONFIG_PM_ENABLE
-    if (s_cpu_max_lock) {
-        (void)esp_pm_lock_release(s_cpu_max_lock);
-    }
+    display_pm_release_240();
 #endif
     display_on = false;
     s_sleep_requested = false;
@@ -116,9 +130,7 @@ void display_manager_turn_on(void) {
         
         // 1. Boost CPU to 240MHz immediately for 60fps UI
         #if CONFIG_PM_ENABLE
-        if (s_cpu_max_lock) {
-            (void)esp_pm_lock_acquire(s_cpu_max_lock);
-        }
+        display_pm_acquire_240();
         #endif
         // 2, 3, 4. Serialize QSPI wake + brightness + LVGL resume INSIDE lvgl_port_lock()
         if (lvgl_port_lock(1500)) {
@@ -147,6 +159,10 @@ void display_manager_turn_on(void) {
 
 bool display_manager_is_on(void) {
     return display_on;
+}
+
+bool display_manager_is_waking(void) {
+    return s_display_waking;
 }
 
 void display_manager_reset_timer(void) {
@@ -243,11 +259,16 @@ static void display_manager_task(void *arg) {
 
                     if (tap_count >= 3) {
                         tap_count = 0;
-                        ESP_LOGI(TAG, "Triple-tap confirmed! Waking display + TARS 4.5s Quick-Listen.");
-                        display_manager_turn_on();
+                        ESP_LOGI(TAG, "Triple-tap confirmed! Early-waking TARS + display (240MHz).");
+#if CONFIG_PM_ENABLE
+                        display_pm_acquire_240(); // Boost to 240MHz BEFORE TLS starts so zero ms runs at 80MHz!
+#endif
+                        s_display_waking = true;
                         if (app_tars_on_triple_tap_wake) {
                             app_tars_on_triple_tap_wake();
                         }
+                        display_manager_turn_on();
+                        s_display_waking = false;
                     } else {
                         vTaskDelay(pdMS_TO_TICKS(25)); // Brief debounce before next tap
                     }
@@ -294,8 +315,6 @@ void display_manager_pm_early_init(void)
     if (!s_cpu_max_lock) {
         (void)esp_pm_lock_create(ESP_PM_CPU_FREQ_MAX, 0, "disp_cpu", &s_cpu_max_lock);
     }
-    if (s_cpu_max_lock) {
-        (void)esp_pm_lock_acquire(s_cpu_max_lock);
-    }
+    display_pm_acquire_240();
 #endif
 }

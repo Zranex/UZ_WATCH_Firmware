@@ -10,6 +10,7 @@ void display_manager_turn_on(void);
 void display_manager_turn_off(void);
 void display_manager_request_off(void);
 bool display_manager_is_on(void);
+bool display_manager_is_waking(void);
 void display_manager_reset_timer(void);
 
 void display_manager_set_timeout(uint32_t timeout_ms);
